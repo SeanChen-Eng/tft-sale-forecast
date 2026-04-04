@@ -44,9 +44,23 @@ def is_negative(value):
 @register.filter
 def sum_values(dictionary):
     try:
+        if dictionary is None:
+            return 0
+        if not hasattr(dictionary, "values"):
+            return float(dictionary) if dictionary else 0
         return sum(float(v) for v in dictionary.values())
     except (TypeError, ValueError):
         return 0
+
+
+@register.filter
+def format_month(m):
+    s = str(m).replace(".0", "")
+    if "-" in s:
+        return s
+    if len(s) == 1:
+        return f"2026-0{s}"
+    return f"2026-{s}"
 
 
 @register.filter

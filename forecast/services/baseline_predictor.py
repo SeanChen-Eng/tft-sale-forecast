@@ -322,7 +322,7 @@ def run_baseline_prediction(
     os.makedirs(output_dir, exist_ok=True)
 
     df_predictions = pd.DataFrame(predictions)
-    csv_path = os.path.join(output_dir, "forecast_monthly.csv")
+    csv_path = os.path.join(output_dir, "forecast.csv")
     df_predictions.to_csv(csv_path, index=False, encoding="utf-8-sig")
 
     # Wide format
@@ -331,7 +331,7 @@ def run_baseline_prediction(
     ).reset_index()
     month_cols = [f"{max_year}-{m:02d}" for m in range(pred_start, pred_end + 1)]
     df_wide.columns = ["item", "customer"] + month_cols
-    wide_csv_path = os.path.join(output_dir, "forecast_monthly_wide.csv")
+    wide_csv_path = os.path.join(output_dir, "forecast_wide.csv")
     df_wide.to_csv(wide_csv_path, index=False, encoding="utf-8-sig")
 
     # Generate baseline comparison CSV
@@ -400,7 +400,7 @@ def run_baseline_prediction(
     )
 
     baseline_totals = baseline_df.groupby("month")["baseline_qty"].sum().to_dict()
-    baseline_totals = {int(k): float(v) for k, v in baseline_totals.items()}
+    baseline_totals = {str(k): float(v) for k, v in sorted(baseline_totals.items())}
 
     # Calculate diff stats
     diff_values = baseline_compare["difference"].dropna()
@@ -444,10 +444,13 @@ def run_baseline_prediction(
         "final_pred_nonzero": len(df_predictions[df_predictions["quantity"] > 0]),
         "final_pred_zero": len(df_predictions[df_predictions["quantity"] == 0]),
         "monthly_totals": {
-            int(m): float(qty)
-            for m, qty in df_predictions.groupby("month")["quantity"].sum().items()
+            str(m): float(qty)
+            for m, qty in sorted(
+                df_predictions.groupby("month")["quantity"].sum().items()
+            )
         },
         "baseline_totals": baseline_totals,
+        "predict_year": max_year,
         "predict_months": list(range(pred_start, pred_end + 1)),
         "baseline_weight": baseline_weight,
         "method_stats": method_stats,

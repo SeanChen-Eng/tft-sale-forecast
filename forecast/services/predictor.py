@@ -419,16 +419,10 @@ def run_prediction(
     os.makedirs(output_dir, exist_ok=True)
 
     df_predictions = pd.DataFrame(predictions)
-    csv_path = os.path.join(output_dir, "forecast_monthly.csv")
+    csv_path = os.path.join(output_dir, "forecast.csv")
     df_predictions.to_csv(csv_path, index=False, encoding="utf-8-sig")
 
-    # Wide format
-    df_wide = df_predictions.pivot_table(
-        index=["item", "customer"], columns="month", values="quantity", aggfunc="sum"
-    ).reset_index()
-    month_cols = [f"{max_year}-{m:02d}" for m in range(pred_start, pred_end + 1)]
-    df_wide.columns = ["item", "customer"] + month_cols
-    wide_csv_path = os.path.join(output_dir, "forecast_monthly_wide.csv")
+    wide_csv_path = os.path.join(output_dir, "forecast_wide.csv")
     df_wide.to_csv(wide_csv_path, index=False, encoding="utf-8-sig")
 
     # Summary stats
@@ -442,9 +436,12 @@ def run_prediction(
             df_predictions[df_predictions["method"] == "Historical_with_trend"]
         ),
         "monthly_totals": {
-            int(m): float(qty)
-            for m, qty in df_predictions.groupby("month")["quantity"].sum().items()
+            str(m): float(qty)
+            for m, qty in sorted(
+                df_predictions.groupby("month")["quantity"].sum().items()
+            )
         },
+        "predict_year": max_year,
         "avg_trend_factor": float(np.mean(list(trend_factors.values())))
         if trend_factors
         else None,

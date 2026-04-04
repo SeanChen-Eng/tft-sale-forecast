@@ -71,9 +71,9 @@
             </tr>
         </thead>
         <tbody>
-            {% for month, qty in summary.monthly_totals.items|dictsort:0 %}
+            {% for month, qty in summary.monthly_totals.items %}
             <tr>
-                <td>2026-{{ month }}</td>
+                <td>{{ month|format_month }}</td>
                 <td style="text-align:right;"><strong>{{ qty|floatformat:0|intcomma }}</strong></td>
                 {% if summary.baseline_totals %}
                 <td style="text-align:right;">{{ summary.baseline_totals|get_item:month|floatformat:0|intcomma }}</td>
@@ -83,14 +83,18 @@
                 {% endif %}
             </tr>
             {% endfor %}
+            {% with pred_total=summary.monthly_totals|sum_values %}
             <tr style="background:#f7fafc;font-weight:bold;">
                 <td>Total</td>
-                <td style="text-align:right;">{{ summary.monthly_totals|sum_values|floatformat:0|intcomma }}</td>
+                <td style="text-align:right;">{{ pred_total|floatformat:0|intcomma }}</td>
                 {% if summary.baseline_totals %}
-                <td style="text-align:right;">{{ summary.baseline_totals|sum_values|floatformat:0|intcomma }}</td>
-                <td style="text-align:right;">-</td>
+                {% with base_total=summary.baseline_totals|sum_values %}
+                <td style="text-align:right;">{{ base_total|floatformat:0|intcomma }}</td>
+                <td style="text-align:right;">{{ base_total|subtract:pred_total|abs_filter|floatformat:0|intcomma }}</td>
+                {% endwith %}
                 {% endif %}
             </tr>
+            {% endwith %}
         </tbody>
     </table>
     {% endif %}
@@ -100,9 +104,6 @@
         <summary style="cursor:pointer;font-size:14px;color:#4a5568;">&#128221; Training Log</summary>
         <pre style="background:#1a202c;color:#e2e8f0;padding:16px;border-radius:6px;font-size:12px;max-height:400px;overflow:auto;white-space:pre-wrap;word-wrap:break-word;">{{ job.training_log }}</pre>
     </details>
-    <a href="{% url 'forecast:download_log' job_id=job.id %}" class="btn-download" style="margin-top:12px;background:#edf2f7;border-color:#cbd5e0;color:#4a5568;">
-        &#128229; Download Log (.md)
-    </a>
     {% endif %}
 
     <div class="download-section">
@@ -110,11 +111,11 @@
             &#128229; Download Forecast CSV
         </a>
         <a href="{% url 'forecast:download' job_id=job.id file_type='wide_csv' %}" class="btn-download">
-            &#128229; Download Wide Format
+            &#128229; Download Forecast Wide Format
         </a>
         {% if job.result_baseline_csv %}
         <a href="{% url 'forecast:download' job_id=job.id file_type='baseline_csv' %}" class="btn-download" style="background:#ebf8ff;border-color:#2b6cb0;color:#2b6cb0;">
-            &#128202; Download vs Baseline
+            &#128202; Download Forecast vs Baseline
         </a>
         {% endif %}
         <a href="{% url 'forecast:index' %}" class="btn-download" style="border-color:#a0aec0;color:#4a5568;">
