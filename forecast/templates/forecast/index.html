@@ -1,0 +1,142 @@
+{% extends "forecast/base.html" %}
+
+{% block title %}SalesForecast - Upload Data{% endblock %}
+
+{% block content %}
+<div class="card">
+    <h1>Sales Forecast</h1>
+    <p class="subtitle">Upload your sales data Excel file and generate AI-powered monthly predictions with trend analysis.</p>
+
+    {% if form.errors %}
+    <div class="alert-error">Please select a file to upload.</div>
+    {% endif %}
+
+    <form method="post" enctype="multipart/form-data" id="upload-form" action="{% url 'forecast:upload' %}">
+        {% csrf_token %}
+
+        <div class="form-group">
+            <label>{{ form.file.label }}</label>
+            <div class="file-upload-area" id="drop-area">
+                <input type="file" name="file" id="file-input" class="file-input"
+                       accept=".xlsx,.xls" required onchange="handleFileSelect(this)">
+                <div class="upload-icon">&#128196;</div>
+                <div class="upload-text" id="upload-text"><strong>Click or drag</strong> to upload your Excel file</div>
+                <div class="upload-text" style="font-size:12px;margin-top:4px;color:#a0aec0;">.xlsx or .xls format</div>
+            </div>
+        </div>
+
+        <div class="form-group">
+            <label>Baseline Forecast (Optional)</label>
+            <div class="file-upload-area" id="baseline-drop-area">
+                <input type="file" name="baseline_file" id="baseline-file-input" class="file-input"
+                       accept=".xlsx,.xls" onchange="handleBaselineFileSelect(this)">
+                <div class="upload-icon">&#128202;</div>
+                <div class="upload-text" id="baseline-upload-text"><strong>Click or drag</strong> to upload baseline forecast</div>
+                <div class="upload-text" style="font-size:12px;margin-top:4px;color:#a0aec0;">Include your business forecast for better predictions</div>
+            </div>
+        </div>
+
+        <div class="form-group">
+            <label>{{ form.predict_months.label }}</label>
+            {{ form.predict_months }}
+        </div>
+
+        <div class="form-group">
+            <label>{{ form.baseline_weight.label }}</label>
+            {{ form.baseline_weight }}
+            <div style="font-size:12px;color:#718096;margin-top:4px;">
+                Higher TFT = more model prediction, Higher Baseline = more business forecast
+            </div>
+        </div>
+
+        <button type="submit" class="btn-primary" id="submit-btn">
+            Start Forecast
+        </button>
+
+        <div class="progress-container" id="progress-box">
+            <div class="progress-bar-wrap">
+                <div class="progress-bar-fill" id="progress-fill"></div>
+            </div>
+            <div class="progress-text" id="progress-text">Preparing...</div>
+        </div>
+    </form>
+
+    {% if recent_jobs %}
+    <div class="recent-jobs">
+        <h2 style="font-size:16px;color:#718096;margin-bottom:12px;">Recent Forecasts</h2>
+        {% for job in recent_jobs %}
+        <a href="{% url 'forecast:result' job.id %}" class="job-item">
+            <div>
+                <div class="job-name">{{ job.original_filename }}</div>
+                <div class="job-time">{{ job.created_at|date:"M d, H:i" }}</div>
+            </div>
+            <span class="status-badge status-{{ job.status }}">{{ job.status }}</span>
+        </a>
+        {% endfor %}
+    </div>
+    {% endif %}
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+const dropArea = document.getElementById('drop-area');
+const fileInput = document.getElementById('file-input');
+const uploadText = document.getElementById('upload-text');
+const form = document.getElementById('upload-form');
+const submitBtn = document.getElementById('submit-btn');
+const progressBox = document.getElementById('progress-box');
+const progressFill = document.getElementById('progress-fill');
+const progressText = document.getElementById('progress-text');
+
+const baselineDropArea = document.getElementById('baseline-drop-area');
+const baselineFileInput = document.getElementById('baseline-file-input');
+const baselineUploadText = document.getElementById('baseline-upload-text');
+
+dropArea.addEventListener('click', () => fileInput.click());
+
+['dragenter', 'dragover'].forEach(evt => {
+    dropArea.addEventListener(evt, e => { e.preventDefault(); dropArea.style.borderColor='#667eea'; });
+});
+['dragleave', 'drop'].forEach(evt => {
+    dropArea.addEventListener(evt, e => { e.preventDefault(); dropArea.style.borderColor='#cbd5e0'; });
+});
+dropArea.addEventListener('drop', e => {
+    const f = e.dataTransfer.files[0];
+    if (f) { fileInput.files = e.dataTransfer.files; handleFileSelect(fileInput); }
+});
+
+function handleFileSelect(input) {
+    if (input.files && input.files[0]) {
+        uploadText.innerHTML = '<strong>' + input.files[0].name + '</strong> selected';
+        dropArea.classList.add('has-file');
+    }
+}
+
+baselineDropArea.addEventListener('click', () => baselineFileInput.click());
+
+['dragenter', 'dragover'].forEach(evt => {
+    baselineDropArea.addEventListener(evt, e => { e.preventDefault(); baselineDropArea.style.borderColor='#667eea'; });
+});
+['dragleave', 'drop'].forEach(evt => {
+    baselineDropArea.addEventListener(evt, e => { e.preventDefault(); baselineDropArea.style.borderColor='#cbd5e0'; });
+});
+baselineDropArea.addEventListener('drop', e => {
+    const f = e.dataTransfer.files[0];
+    if (f) { baselineFileInput.files = e.dataTransfer.files; handleBaselineFileSelect(baselineFileInput); }
+});
+
+function handleBaselineFileSelect(input) {
+    if (input.files && input.files[0]) {
+        baselineUploadText.innerHTML = '<strong>' + input.files[0].name + '</strong> selected';
+        baselineDropArea.classList.add('has-file');
+    }
+}
+
+form.addEventListener('submit', function(e) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Processing...';
+    progressBox.style.display = 'block';
+});
+</script>
+{% endblock %}

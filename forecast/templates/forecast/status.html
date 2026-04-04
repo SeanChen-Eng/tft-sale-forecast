@@ -1,0 +1,55 @@
+{% extends "forecast/base.html" %}
+
+{% block title %}Processing Forecast - SalesForecast{% endblock %}
+
+{% block content %}
+<div class="card">
+    <h1>Processing Forecast</h1>
+    <p class="subtitle">Your prediction is being generated. This may take a moment...</p>
+
+    <div style="margin-bottom: 24px;">
+        <span style="color:#4a5568;font-weight:500;">File:</span>
+        <span style="color:#718096;">{{ job.original_filename }}</span>
+        &nbsp;&nbsp;
+        <span class="status-badge status-{{ job.status }}">{{ job.get_status_display }}</span>
+    </div>
+
+    <div class="progress-container" style="display:block;">
+        <div class="progress-bar-wrap">
+            <div class="progress-bar-fill" id="progress-fill"></div>
+        </div>
+        <div class="progress-text" id="progress-text">Initializing...</div>
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+const jobId = '{{ job.id }}';
+const fill = document.getElementById('progress-fill');
+const text = document.getElementById('progress-text');
+
+function pollStatus() {
+    fetch('{% url "forecast:job_status" job_id=job.id %}', {
+        headers: { 'X-Requested-With': 'XMLHttpRequest' }
+    })
+    .then(r => r.json())
+    .then(data => {
+        fill.style.width = data.progress + '%';
+        text.textContent = data.message || ('Progress: ' + data.progress + '%');
+        if (!data.is_complete) {
+            setTimeout(pollStatus, 1500);
+        } else {
+            text.textContent = data.message;
+            if (data.status === 'completed') {
+                setTimeout(() => {
+                    window.location.href = '{% url "forecast:result" job_id=job.id %}';
+                }, 1000);
+            }
+        }
+    })
+    .catch(() => setTimeout(pollStatus, 2000));
+}
+pollStatus();
+</script>
+{% endblock %}

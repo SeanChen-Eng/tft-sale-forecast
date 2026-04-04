@@ -1,0 +1,459 @@
+"""
+Baseline-Aware Prediction Entry Point
+"""
+
+import logging
+import pandas as pd
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import DataLoader
+from sklearn.preprocessing import StandardScaler, MinMaxScaler
+
+logger = logging.getLogger(__name__)
+
+from forecast.services.data_loader import (
+    ActualSalesLoader,
+    BaselineLoader,
+    DataMerger,
+    CUSTOMER_NUMBER_CORRECTIONS,
+)
+from forecast.services.predictor import (
+    EnhancedTFT,
+    TimeSeriesDataset,
+    add_time_features,
+    prepare_sequences,
+    update_progress,
+    BASELINE_FEATURE_COLS,
+    MIN_TRAINING_MONTHS,
+    SEQ_LEN,
+    NUM_EPOCHS,
+    BATCH_SIZE,
+    LEARNING_RATE,
+    HIDDEN_SIZE,
+    NUM_HEADS,
+    DROPOUT,
+    BASELINE_WEIGHT,
+)
+
+
+def run_baseline_prediction(
+    job_id,
+    actual_file_path,
+    baseline_file_path,
+    predict_months,
+    output_dir,
+    baseline_weight=0.7,
+):
+    """
+    Main prediction entry point with baseline support.
+
+    Args:
+        job_id: Unique job identifier
+        actual_file_path: Path to actual sales Excel file
+        baseline_file_path: Path to baseline forecast Excel file
+        predict_months: Number of months to predict (4-12, max 9)
+        output_dir: Directory to save results
+        baseline_weight: Weight for baseline in blend (0-1), default 0.7
+
+    Returns:
+        tuple: (csv_path, wide_csv_path, summary_dict)
+    """
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    feature_cols = BASELINE_FEATURE_COLS
+
+    # --- Step 1: Load and prepare data ---
+    update_progress(job_id, 5, "Loading actual sales data...")
+    actual_loader = ActualSalesLoader(CUSTOMER_NUMBER_CORRECTIONS)
+    baseline_loader = BaselineLoader()
+    merger = DataMerger(actual_loader, baseline_loader)
+
+    actual_df = actual_loader.load(actual_file_path)
+    baseline_df = baseline_loader.load(baseline_file_path)
+
+    data = merger.prepare_training_data(actual_df, baseline_df)
+    train_df = data["train_df"]
+    predict_df = data["predict_df"]
+    combos_with_history = data["combos_with_history"]
+    combos_baseline_only = data["combos_baseline_only"]
+
+    update_progress(
+        job_id,
+        10,
+        f"Loaded {len(actual_df):,} actual records, {len(baseline_df):,} baseline records",
+    )
+    update_progress(
+        job_id,
+        12,
+        f"Combos with history: {len(combos_with_history)}, baseline-only: {len(combos_baseline_only)}",
+    )
+
+    # --- Step 2: Prepare training data ---
+    update_progress(job_id, 20, "Preparing training data...")
+    train_df = add_time_features(train_df)
+
+    combo_months = (
+        train_df.groupby(["item", "customer"]).size().reset_index(name="month_count")
+    )
+    sufficient_combos = combo_months[combo_months["month_count"] >= MIN_TRAINING_MONTHS]
+    sufficient_combos = sufficient_combos[
+        sufficient_combos.apply(
+            lambda r: (r["item"], r["customer"]) in combos_with_history, axis=1
+        )
+    ]
+
+    # === Training Data Statistics ===
+    logger.info(f"Total combos with history: {len(combos_with_history)}")
+    logger.info(
+        f"Combos with >= {MIN_TRAINING_MONTHS} months: {len(sufficient_combos)}"
+    )
+
+    month_dist = combo_months["month_count"].value_counts().sort_index()
+    logger.info(f"Month count distribution: {month_dist.to_dict()}")
+
+    train_qty = train_df["quantity"].values
+    zero_ratio = (train_qty == 0).sum() / len(train_qty) * 100
+    logger.info(f"Training data: {len(train_qty)} records, {zero_ratio:.1f}% zeros")
+    logger.info(
+        f"Quantity stats: min={train_qty.min():.1f}, max={train_qty.max():.1f}, mean={train_qty.mean():.1f}"
+    )
+
+    X_qty, X_feat, y, _ = prepare_sequences(
+        train_df, sufficient_combos, SEQ_LEN, feature_cols
+    )
+
+    if len(X_qty) == 0:
+        raise ValueError("No valid training sequences found.")
+
+    # Scalers
+    qty_scaler = StandardScaler()
+    X_qty_scaled = qty_scaler.fit_transform(X_qty.reshape(-1, 1)).reshape(X_qty.shape)
+    y_scaled = qty_scaler.transform(y.reshape(-1, 1)).flatten()
+
+    feat_scaler = MinMaxScaler()
+    X_feat_scaled = feat_scaler.fit_transform(
+        X_feat.reshape(-1, len(feature_cols))
+    ).reshape(X_feat.shape)
+
+    # DataLoader
+    dataset = TimeSeriesDataset(
+        torch.FloatTensor(X_qty_scaled).unsqueeze(-1),
+        torch.FloatTensor(X_feat_scaled),
+        torch.FloatTensor(y_scaled),
+    )
+    train_loader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True)
+    update_progress(job_id, 30, f"Training sequences: {len(X_qty)}")
+
+    # --- Step 3: Train model ---
+    update_progress(job_id, 35, "Training model...")
+    model = EnhancedTFT(
+        input_size=1,
+        feature_size=len(feature_cols),
+        hidden_size=HIDDEN_SIZE,
+        num_heads=NUM_HEADS,
+        dropout=DROPOUT,
+    ).to(device)
+
+    criterion = nn.MSELoss()
+    optimizer = optim.Adam(model.parameters(), lr=LEARNING_RATE)
+
+    model.train()
+    total_epochs = NUM_EPOCHS
+    epoch_losses = []
+
+    for epoch in range(total_epochs):
+        total_loss = 0
+        for batch_qty, batch_feat, batch_y in train_loader:
+            batch_qty = batch_qty.to(device)
+            batch_feat = batch_feat.to(device)
+            batch_y = batch_y.to(device)
+            optimizer.zero_grad()
+            outputs = model(batch_qty, batch_feat)
+            loss = criterion(outputs, batch_y)
+            loss.backward()
+            optimizer.step()
+            total_loss += loss.item()
+
+        avg_loss = total_loss / len(train_loader)
+        epoch_losses.append(avg_loss)
+
+        progress_pct = int(35 + (epoch + 1) / total_epochs * 25)
+        if (epoch + 1) % 10 == 0 or epoch == total_epochs - 1:
+            logger.info(f"Epoch {epoch + 1}/{total_epochs}: Loss={avg_loss:.4f}")
+            update_progress(
+                job_id,
+                progress_pct,
+                f"Epoch [{epoch + 1}/{total_epochs}] Loss: {avg_loss:.4f}",
+            )
+
+    logger.info(f"=== Training Summary ===")
+    logger.info(f"Initial loss: {epoch_losses[0]:.4f}")
+    logger.info(f"Final loss: {epoch_losses[-1]:.4f}")
+    logger.info(
+        f"Loss reduction: {(epoch_losses[0] - epoch_losses[-1]) / epoch_losses[0] * 100:.1f}%"
+    )
+    logger.info(f"Training samples: {len(X_qty)}")
+
+    update_progress(job_id, 60, "Training complete.")
+
+    # --- Step 4: Two-tier prediction ---
+    model.eval()
+    predictions = []
+    pred_start = 4
+    pred_end = min(12, pred_start + predict_months - 1)
+    max_year = 2026
+
+    # Build baseline lookup
+    baseline_lookup = {}
+    for _, row in baseline_df.iterrows():
+        key = (row["item"], row["customer"], row["month"])
+        baseline_lookup[key] = row["baseline_qty"]
+
+    total_combos = len(combos_with_history) + len(combos_baseline_only)
+    combo_idx = 0
+
+    update_progress(job_id, 65, "Predicting with TFT + baseline...")
+
+    # Tier 1: TFT predictions for combos with history
+    with torch.no_grad():
+        for _, row in sufficient_combos.iterrows():
+            combo_idx += 1
+            item, customer = row["item"], row["customer"]
+
+            combo_data = train_df[
+                (train_df["item"] == item) & (train_df["customer"] == customer)
+            ].sort_values(["year", "month"])
+
+            quantities = combo_data["quantity"].values
+            feat_matrix = combo_data[feature_cols].values
+            baseline_vals = combo_data["baseline_qty"].values
+
+            current_qty = quantities[-SEQ_LEN:].copy()
+            current_feat = feat_matrix[-SEQ_LEN:].copy()
+            current_baseline = baseline_vals[-SEQ_LEN:].copy()
+
+            for month in range(pred_start, pred_end + 1):
+                baseline = baseline_lookup.get((item, customer, month), 0)
+
+                month_features = {
+                    "month": month,
+                    "quarter": (month - 1) // 3 + 1,
+                    "is_peak_season": 1 if month in [9, 10, 11, 12] else 0,
+                    "is_low_season": 1 if month in [1, 2, 3] else 0,
+                    "is_year_end": 1 if month in [11, 12] else 0,
+                    "is_spring_festival": 1 if month in [2, 3] else 0,
+                    "baseline_qty": baseline,
+                }
+                next_feat = np.array([[month_features[col] for col in feature_cols]])
+
+                qty_scaled = qty_scaler.transform(
+                    current_qty[-SEQ_LEN:].reshape(-1, 1)
+                ).flatten()
+                feat_scaled = feat_scaler.transform(
+                    np.vstack([current_feat, next_feat])[-SEQ_LEN:]
+                )
+
+                qty_tensor = (
+                    torch.FloatTensor(qty_scaled).unsqueeze(0).unsqueeze(-1).to(device)
+                )
+                feat_tensor = torch.FloatTensor(feat_scaled).unsqueeze(0).to(device)
+
+                tft_pred = model(qty_tensor, feat_tensor).cpu().numpy()
+                tft_pred = qty_scaler.inverse_transform(tft_pred.reshape(-1, 1))[0, 0]
+                tft_pred = max(0, tft_pred)
+
+                # Blend with baseline
+                final_pred = (
+                    baseline_weight * tft_pred + (1 - baseline_weight) * baseline
+                )
+
+                predictions.append(
+                    {
+                        "item": item,
+                        "customer": customer,
+                        "year": max_year,
+                        "month": month,
+                        "quantity": round(final_pred, 2),
+                        "method": "TFT_with_baseline",
+                        "baseline_qty": baseline,
+                        "tft_pred": round(tft_pred, 2),
+                    }
+                )
+
+                current_qty = np.append(current_qty[1:], final_pred)
+                current_feat = np.vstack([current_feat[1:], next_feat])
+
+            pct = int(65 + combo_idx / total_combos * 25)
+            update_progress(job_id, pct, f"Predicting... ({combo_idx}/{total_combos})")
+
+    # Tier 2: Baseline-only for combos without history
+    update_progress(job_id, 85, "Adding baseline-only predictions...")
+    baseline_only_combos = predict_df[
+        predict_df.apply(
+            lambda r: (r["item"], r["customer"]) in combos_baseline_only, axis=1
+        )
+    ]
+
+    for _, row in baseline_only_combos.iterrows():
+        item = row["item"]
+        customer = row["customer"]
+        month = row["month"]
+        baseline = row["baseline_qty"]
+
+        predictions.append(
+            {
+                "item": item,
+                "customer": customer,
+                "year": max_year,
+                "month": month,
+                "quantity": round(baseline, 2),
+                "method": "baseline_only",
+                "baseline_qty": baseline,
+                "tft_pred": None,
+            }
+        )
+
+    # --- Step 5: Save results ---
+    update_progress(job_id, 95, "Generating reports...")
+
+    import os
+
+    os.makedirs(output_dir, exist_ok=True)
+
+    df_predictions = pd.DataFrame(predictions)
+    csv_path = os.path.join(output_dir, "forecast_monthly.csv")
+    df_predictions.to_csv(csv_path, index=False, encoding="utf-8-sig")
+
+    # Wide format
+    df_wide = df_predictions.pivot_table(
+        index=["item", "customer"], columns="month", values="quantity", aggfunc="sum"
+    ).reset_index()
+    month_cols = [f"{max_year}-{m:02d}" for m in range(pred_start, pred_end + 1)]
+    df_wide.columns = ["item", "customer"] + month_cols
+    wide_csv_path = os.path.join(output_dir, "forecast_monthly_wide.csv")
+    df_wide.to_csv(wide_csv_path, index=False, encoding="utf-8-sig")
+
+    # Generate baseline comparison CSV
+    baseline_compare = baseline_df.copy()
+    baseline_compare = baseline_compare.sort_values(["item", "customer", "month"])
+
+    predictions_df = pd.DataFrame(predictions)
+    predictions_df = predictions_df.sort_values(["item", "customer", "month"])
+
+    baseline_compare = baseline_compare.merge(
+        predictions_df[
+            [
+                "item",
+                "customer",
+                "month",
+                "quantity",
+                "method",
+                "baseline_qty",
+                "tft_pred",
+            ]
+        ],
+        on=["item", "customer", "month"],
+        how="left",
+        suffixes=("_baseline", "_pred"),
+    )
+
+    baseline_compare = baseline_compare.rename(
+        columns={
+            "quantity": "predicted_qty",
+            "baseline_qty_pred": "baseline_qty",
+        }
+    )
+
+    baseline_compare["difference"] = (
+        baseline_compare["predicted_qty"] - baseline_compare["baseline_qty"]
+    )
+    baseline_compare["diff_pct"] = baseline_compare.apply(
+        lambda row: (row["difference"] / row["baseline_qty"] * 100)
+        if row["baseline_qty"] != 0 and pd.notna(row["baseline_qty"])
+        else 0,
+        axis=1,
+    ).round(1)
+    baseline_compare["method"] = baseline_compare["method"].fillna("baseline_only")
+
+    baseline_compare = baseline_compare.sort_values(["item", "customer", "month"])
+
+    baseline_csv_path = os.path.join(output_dir, "forecast_vs_baseline.csv")
+    baseline_compare.to_csv(baseline_csv_path, index=False, encoding="utf-8-sig")
+
+    logger.info(f"=== Prediction Statistics ===")
+    logger.info(f"Total predictions: {len(df_predictions)}")
+    logger.info(
+        f"TFT predictions > 0: {len(df_predictions[df_predictions['tft_pred'].notna() & (df_predictions['tft_pred'] > 0)])}"
+    )
+    logger.info(
+        f"TFT predictions = 0: {len(df_predictions[df_predictions['tft_pred'].notna() & (df_predictions['tft_pred'] == 0)])}"
+    )
+    logger.info(
+        f"Baseline-only: {len(df_predictions[df_predictions['method'] == 'baseline_only'])}"
+    )
+    logger.info(
+        f"Final predictions > 0: {len(df_predictions[df_predictions['quantity'] > 0])}"
+    )
+    logger.info(
+        f"Final predictions = 0: {len(df_predictions[df_predictions['quantity'] == 0])}"
+    )
+
+    baseline_totals = baseline_df.groupby("month")["baseline_qty"].sum().to_dict()
+    baseline_totals = {int(k): float(v) for k, v in baseline_totals.items()}
+
+    # Calculate diff stats
+    diff_values = baseline_compare["difference"].dropna()
+    valid_pct = baseline_compare["diff_pct"].dropna()
+    valid_pct = valid_pct[~valid_pct.replace([float("inf"), float("-inf")], 0).isna()]
+
+    if len(diff_values) > 0:
+        diff_stats = {
+            "avg_diff": float(diff_values.mean()),
+            "max_diff": float(diff_values.max()),
+            "min_diff": float(diff_values.min()),
+            "avg_diff_pct": float(valid_pct.mean()) if len(valid_pct) > 0 else 0,
+        }
+    else:
+        diff_stats = {}
+
+    # Method stats
+    method_counts = df_predictions["method"].value_counts().to_dict()
+    method_stats = {k: int(v) for k, v in method_counts.items()}
+
+    # Summary
+    summary = {
+        "total_records": len(df_predictions),
+        "total_combos": len(df_predictions.groupby(["item", "customer"])),
+        "tft_with_baseline_records": len(
+            df_predictions[df_predictions["method"] == "TFT_with_baseline"]
+        ),
+        "baseline_only_records": len(
+            df_predictions[df_predictions["method"] == "baseline_only"]
+        ),
+        "tft_pred_nonzero": len(
+            df_predictions[
+                df_predictions["tft_pred"].notna() & (df_predictions["tft_pred"] > 0)
+            ]
+        ),
+        "tft_pred_zero": len(
+            df_predictions[
+                df_predictions["tft_pred"].notna() & (df_predictions["tft_pred"] == 0)
+            ]
+        ),
+        "final_pred_nonzero": len(df_predictions[df_predictions["quantity"] > 0]),
+        "final_pred_zero": len(df_predictions[df_predictions["quantity"] == 0]),
+        "monthly_totals": {
+            int(m): float(qty)
+            for m, qty in df_predictions.groupby("month")["quantity"].sum().items()
+        },
+        "baseline_totals": baseline_totals,
+        "predict_months": list(range(pred_start, pred_end + 1)),
+        "baseline_weight": baseline_weight,
+        "method_stats": method_stats,
+        "diff_stats": diff_stats,
+    }
+
+    update_progress(job_id, 100, "Forecast complete!")
+
+    return csv_path, wide_csv_path, baseline_csv_path, summary

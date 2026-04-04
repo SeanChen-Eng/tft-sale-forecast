@@ -1,0 +1,153 @@
+{% extends "forecast/base.html" %}
+{% load humanize custom_filters %}
+
+{% block title %}Forecast Result - SalesForecast{% endblock %}
+
+{% block content %}
+<div class="card">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+        <h1 style="margin:0;">Forecast Results</h1>
+        <span class="status-badge status-{{ job.status }}">{{ job.get_status_display }}</span>
+    </div>
+    <p class="subtitle">
+        File: <strong>{{ job.original_filename }}</strong> &middot;
+        {{ job.created_at|date:"M d, Y H:i" }}
+    </p>
+
+    {% if summary.error %}
+    <div class="alert-error">
+        Prediction failed: {{ summary.error }}
+    </div>
+    {% else %}
+    
+    {% if job.baseline_filename %}
+    <div style="background:#f7fafc;padding:12px;border-radius:8px;margin-bottom:20px;border-left:4px solid #667eea;">
+        <strong>Baseline:</strong> {{ job.baseline_filename }} &nbsp;|&nbsp;
+        <strong>Weight:</strong> {{ summary.baseline_weight|default:job.baseline_weight|default:"0.7"|floatformat:1 }} TFT + {{ summary.baseline_weight|default:job.baseline_weight|default:"0.7"|subtract:1|abs_filter|floatformat:1 }} Baseline
+    </div>
+    {% endif %}
+
+    <div class="stat-grid">
+        <div class="stat-card">
+            <div class="stat-value">{{ summary.total_records|default:"-" }}</div>
+            <div class="stat-label">Total Records</div>
+        </div>
+        <div class="stat-card">
+            <div class="stat-value">{{ summary.total_combos|default:"-" }}</div>
+            <div class="stat-label">Item+Customer Combos</div>
+        </div>
+        
+        {% if summary.tft_with_baseline_records %}
+        <div class="stat-card" style="background:#ebf8ff;">
+            <div class="stat-value" style="color:#2b6cb0;">{{ summary.tft_with_baseline_records }}</div>
+            <div class="stat-label">TFT + Baseline Predictions</div>
+        </div>
+        {% endif %}
+        
+        {% if summary.baseline_only_records %}
+        <div class="stat-card" style="background:#f0fff4;">
+            <div class="stat-value" style="color:#276749;">{{ summary.baseline_only_records }}</div>
+            <div class="stat-label">Baseline Only (No History)</div>
+        </div>
+        {% endif %}
+        
+        {% if summary.avg_trend_factor %}
+        <div class="stat-card">
+            <div class="stat-value">{{ summary.avg_trend_factor|floatformat:2 }}</div>
+            <div class="stat-label">Avg Trend Factor</div>
+        </div>
+        {% endif %}
+    </div>
+
+    {% if summary.monthly_totals %}
+    <h2 style="font-size:17px;margin-top:28px;margin-bottom:12px;">Monthly Forecast Totals</h2>
+    <table class="results-table">
+        <thead>
+            <tr>
+                <th>Month</th>
+                <th style="text-align:right;">Predicted Quantity</th>
+                {% if summary.baseline_totals %}<th style="text-align:right;">Baseline</th>{% endif %}
+                {% if summary.baseline_totals %}<th style="text-align:right;">Difference</th>{% endif %}
+            </tr>
+        </thead>
+        <tbody>
+            {% for month, qty in summary.monthly_totals.items|dictsort:0 %}
+            <tr>
+                <td>2026-{{ month }}</td>
+                <td style="text-align:right;"><strong>{{ qty|floatformat:0|intcomma }}</strong></td>
+                {% if summary.baseline_totals %}
+                <td style="text-align:right;">{{ summary.baseline_totals|get_item:month|floatformat:0|intcomma }}</td>
+                <td style="text-align:right;">
+                    {{ summary.baseline_totals|get_item:month|subtract:qty|abs_filter|floatformat:0|intcomma }}
+                </td>
+                {% endif %}
+            </tr>
+            {% endfor %}
+            <tr style="background:#f7fafc;font-weight:bold;">
+                <td>Total</td>
+                <td style="text-align:right;">{{ summary.monthly_totals|sum_values|floatformat:0|intcomma }}</td>
+                {% if summary.baseline_totals %}
+                <td style="text-align:right;">{{ summary.baseline_totals|sum_values|floatformat:0|intcomma }}</td>
+                <td style="text-align:right;">-</td>
+                {% endif %}
+            </tr>
+        </tbody>
+    </table>
+    {% endif %}
+
+    {% if job.training_log and job.status == 'completed' %}
+    <details style="margin-top:20px;">
+        <summary style="cursor:pointer;font-size:14px;color:#4a5568;">&#128221; Training Log</summary>
+        <pre style="background:#1a202c;color:#e2e8f0;padding:16px;border-radius:6px;font-size:12px;max-height:400px;overflow:auto;white-space:pre-wrap;word-wrap:break-word;">{{ job.training_log }}</pre>
+    </details>
+    <a href="{% url 'forecast:download_log' job_id=job.id %}" class="btn-download" style="margin-top:12px;background:#edf2f7;border-color:#cbd5e0;color:#4a5568;">
+        &#128229; Download Log (.md)
+    </a>
+    {% endif %}
+
+    <div class="download-section">
+        <a href="{% url 'forecast:download' job_id=job.id file_type='csv' %}" class="btn-download">
+            &#128229; Download Forecast CSV
+        </a>
+        <a href="{% url 'forecast:download' job_id=job.id file_type='wide_csv' %}" class="btn-download">
+            &#128229; Download Wide Format
+        </a>
+        {% if job.result_baseline_csv %}
+        <a href="{% url 'forecast:download' job_id=job.id file_type='baseline_csv' %}" class="btn-download" style="background:#ebf8ff;border-color:#2b6cb0;color:#2b6cb0;">
+            &#128202; Download vs Baseline
+        </a>
+        {% endif %}
+        <a href="{% url 'forecast:index' %}" class="btn-download" style="border-color:#a0aec0;color:#4a5568;">
+            &#8635; New Forecast
+        </a>
+    </div>
+
+    {% if job.baseline_file and job.status == 'completed' %}
+    <div class="card" style="margin-top:20px;border-left:4px solid #667eea;">
+        <h3 style="margin-top:0;">Re-predict with Different Weight</h3>
+        <p style="font-size:13px;color:#718096;">Re-run prediction with different TFT/Baseline weight without re-uploading files.</p>
+        <form method="post" action="{% url 'forecast:repredict' job.id %}" style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+            {% csrf_token %}
+            <select name="baseline_weight" style="padding:8px 12px;border-radius:4px;border:1px solid #e2e8f0;">
+                <option value="0.3" {% if job.baseline_weight == 0.3 %}selected{% endif %}>30% TFT + 70% Baseline</option>
+                <option value="0.5" {% if job.baseline_weight == 0.5 %}selected{% endif %}>50% TFT + 50% Baseline</option>
+                <option value="0.7" {% if job.baseline_weight == 0.7 or not job.baseline_weight %}selected{% endif %}>70% TFT + 30% Baseline (Default)</option>
+                <option value="0.8" {% if job.baseline_weight == 0.8 %}selected{% endif %}>80% TFT + 20% Baseline</option>
+                <option value="1.0" {% if job.baseline_weight == 1.0 %}selected{% endif %}>100% TFT (No Baseline)</option>
+            </select>
+            <button type="submit" class="btn-primary" style="padding:8px 16px;font-size:14px;">
+                Re-predict
+            </button>
+        </form>
+    </div>
+    {% endif %}
+    {% endif %}
+
+    {% if job.message and not summary.error %}
+    <p style="margin-top:20px;font-size:13px;color:#48bb78;">&#10003; {{ job.message }}</p>
+    {% endif %}
+</div>
+{% endblock %}
+
+{% block extra_js %}
+{% endblock %}

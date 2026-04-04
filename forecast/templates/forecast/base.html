@@ -1,0 +1,246 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% block title %}SalesForecast{% endblock %}</title>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+            background: #f0f4f8;
+            color: #1a202c;
+            min-height: 100vh;
+        }
+        .navbar {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            padding: 16px 32px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            box-shadow: 0 2px 12px rgba(102, 126, 234, 0.3);
+        }
+        .navbar-brand {
+            font-size: 22px;
+            font-weight: 700;
+            color: white;
+            text-decoration: none;
+            letter-spacing: -0.5px;
+        }
+        .navbar-brand span { opacity: 0.85; font-weight: 400; }
+        .nav-links a {
+            color: rgba(255,255,255,0.85);
+            text-decoration: none;
+            margin-left: 24px;
+            font-size: 14px;
+            font-weight: 500;
+            transition: color 0.2s;
+        }
+        .nav-links a:hover { color: white; }
+        .container {
+            max-width: 860px;
+            margin: 40px auto;
+            padding: 0 20px;
+        }
+        .card {
+            background: white;
+            border-radius: 16px;
+            padding: 36px;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.06), 0 8px 30px rgba(0,0,0,0.06);
+        }
+        h1 { font-size: 28px; font-weight: 700; margin-bottom: 8px; color: #1a202c; }
+        h2 { font-size: 22px; font-weight: 600; margin-bottom: 20px; color: #2d3748; }
+        p.subtitle { color: #718096; font-size: 15px; margin-bottom: 32px; line-height: 1.5; }
+
+        /* Form styles */
+        .form-group { margin-bottom: 24px; }
+        .form-group label { display: block; font-weight: 600; font-size: 14px; color: #2d3748; margin-bottom: 10px; }
+        .file-upload-area {
+            border: 2px dashed #cbd5e0;
+            border-radius: 12px;
+            padding: 40px 20px;
+            text-align: center;
+            transition: all 0.25s ease;
+            cursor: pointer;
+            background: #f7fafc;
+        }
+        .file-upload-area:hover { border-color: #667eea; background: #f0f4ff; }
+        .file-upload-area.has-file { border-color: #48bb78; background: #f0fff4; }
+        .upload-icon { font-size: 40px; margin-bottom: 12px; }
+        .upload-text { color: #4a5568; font-size: 15px; }
+        .upload-text strong { color: #667eea; }
+        .file-input { display: none; }
+
+        /* Month options */
+        .month-options { display: flex; gap: 16px; flex-wrap: wrap; }
+        .month-option-wrapper {
+            flex: 1;
+            min-width: 140px;
+            cursor: pointer;
+        }
+        .month-option-label {
+            display: block;
+            text-align: center;
+            padding: 18px 16px;
+            border: 2px solid #e2e8f0;
+            border-radius: 12px;
+            font-weight: 600;
+            font-size: 15px;
+            color: #4a5568;
+            transition: all 0.2s;
+        }
+        .month-option-wrapper input:checked + .month-option-label {
+            border-color: #667eea;
+            background: linear-gradient(135deg, #667eea15, #764ba215);
+            color: #667eea;
+            box-shadow: 0 0 0 4px rgba(102,126,234,0.08);
+        }
+        .month-option-label:hover {
+            border-color: #a0aec0;
+        }
+
+        /* Buttons */
+        .btn-primary {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 100%;
+            padding: 16px;
+            background: linear-gradient(135deg, #667eea, #764ba2);
+            color: white;
+            border: none;
+            border-radius: 12px;
+            font-size: 16px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: transform 0.15s, box-shadow 0.2s;
+            letter-spacing: 0.3px;
+        }
+        .btn-primary:hover { transform: translateY(-1px); box-shadow: 0 6px 20px rgba(102,126,234,0.35); }
+        .btn-primary:active { transform: translateY(0); }
+
+        /* Progress */
+        .progress-container { margin-top: 24px; display: none; }
+        .progress-bar-wrap {
+            height: 10px;
+            background: #edf2f7;
+            border-radius: 5px;
+            overflow: hidden;
+        }
+        .progress-bar-fill {
+            height: 100%;
+            background: linear-gradient(90deg, #667eea, #764ba2);
+            border-radius: 5px;
+            width: 0%;
+            transition: width 0.4s ease;
+        }
+        .progress-text { text-align: center; margin-top: 10px; font-size: 13px; color: #718096; }
+
+        /* Results table */
+        .results-table { width: 100%; border-collapse: collapse; margin: 20px 0; }
+        .results-table th, .results-table td {
+            padding: 12px 16px;
+            text-align: left;
+            border-bottom: 1px solid #edf2f7;
+            font-size: 14px;
+        }
+        .results-table th { font-weight: 600; color: #4a5568; background: #f7fafc; }
+        .results-table tr:hover { background: #f7fafc; }
+        .stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px; margin: 24px 0; }
+        .stat-card {
+            background: #f7fafc;
+            border-radius: 12px;
+            padding: 20px;
+            text-align: center;
+        }
+        .stat-value { font-size: 28px; font-weight: 700; color: #667eea; }
+        .stat-label { font-size: 13px; color: #718096; margin-top: 4px; }
+
+        /* Download buttons */
+        .download-section { display: flex; gap: 12px; margin-top: 24px; flex-wrap: wrap; }
+        .btn-download {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            padding: 12px 24px;
+            background: white;
+            color: #667eea;
+            border: 2px solid #667eea;
+            border-radius: 10px;
+            font-weight: 600;
+            font-size: 14px;
+            cursor: pointer;
+            text-decoration: none;
+            transition: all 0.2s;
+        }
+        .btn-download:hover { background: #667eea; color: white; }
+
+        /* Status badge */
+        .status-badge {
+            display: inline-block;
+            padding: 4px 12px;
+            border-radius: 20px;
+            font-size: 12px;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+        }
+        .status-completed { background: #c6f6d5; color: #22543d; }
+        .status-processing { background: #bee3f8; color: #2a4365; }
+        .status-failed { background: #fed7d7; color: #742a2a; }
+        .status-pending { background: #feebc8; color: #744210; }
+
+        /* Error messages */
+        .errorlist { color: #e53e3e; font-size: 13px; list-style: none; margin-top: 6px; }
+        .alert-error { background: #fff5f5; border-left: 4px solid #e53e3e; padding: 12px 16px; border-radius: 8px; color: #c53030; margin-bottom: 16px; }
+
+        /* Recent jobs */
+        .recent-jobs { margin-top: 32px; }
+        .job-item {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 14px 16px;
+            border-bottom: 1px solid #edf2f7;
+            text-decoration: none;
+            color: inherit;
+            transition: background 0.15s;
+        }
+        .job-item:hover { background: #f7fafc; }
+        .job-item:last-child { border-bottom: none; }
+        .job-name { font-weight: 500; font-size: 14px; }
+        .job-time { font-size: 12px; color: #a0aec0; }
+
+        /* Footer */
+        .footer { text-align: center; padding: 32px; color: #a0aec0; font-size: 13px; }
+
+        @media (max-width: 600px) {
+            .container { margin: 20px auto; padding: 0 12px; }
+            .card { padding: 24px 20px; }
+            .month-options { flex-direction: column; }
+            .download-section { flex-direction: column; }
+        }
+    </style>
+    {% block extra_css %}{% endblock %}
+</head>
+<body>
+    <nav class="navbar">
+        <a href="{% url 'forecast:index' %}" class="navbar-brand">Sales<span>Forecast</span></a>
+        <div class="nav-links">
+            <a href="{% url 'forecast:index' %}">New Forecast</a>
+        </div>
+    </nav>
+
+    <div class="container">
+        {% block content %}{% endblock %}
+    </div>
+
+    <footer class="footer">
+        SalesForecast &middot; TFT-based Sales Prediction
+    </footer>
+
+    {% block extra_js %}{% endblock %}
+</body>
+</html>
