@@ -19,7 +19,7 @@ from django.core.cache import cache
 # ==================== Model Config ====================
 MIN_TRAINING_MONTHS = 6
 SEQ_LEN = 6
-NUM_EPOCHS = 50
+NUM_EPOCHS = 10
 BATCH_SIZE = 32
 LEARNING_RATE = 1e-3
 HIDDEN_SIZE = 64
@@ -459,15 +459,6 @@ def run_prediction(
 
     wide_csv_path = os.path.join(output_dir, "forecast_wide.csv")
     df_wide.to_csv(wide_csv_path, index=False, encoding="utf-8-sig")
-
-    # Summary stats
-    summary = {
-        "total_records": len(df_predictions),
-        "total_combos": len(df_predictions.groupby(["item", "customer"])),
-        "tft_records": len(
-            df_predictions[df_predictions["method"] == "TFT_with_trend"]
-        ),
-    }
 
     # Build monthly totals with year-month keys
     monthly_totals = {}

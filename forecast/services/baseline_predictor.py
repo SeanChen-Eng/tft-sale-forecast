@@ -113,6 +113,29 @@ def run_baseline_prediction(
     combo_months = (
         train_df.groupby(["item", "customer"]).size().reset_index(name="month_count")
     )
+
+    # Log combos with insufficient months
+    insufficient_combos = combo_months[combo_months["month_count"] < MIN_TRAINING_MONTHS]
+    if len(insufficient_combos) > 0:
+        logger.info(f"Combos with < {MIN_TRAINING_MONTHS} months: {len(insufficient_combos)}")
+        for _, r in insufficient_combos.head(10).iterrows():
+            logger.info(f"  {r['item']} + {r['customer']}: {r['month_count']} months")
+
+    # Log combos in combos_with_history but with insufficient months
+    combos_in_history_but_insufficient = [
+        (item, customer) for item, customer in combos_with_history
+        if (item, customer) not in set(zip(combo_months["item"], combo_months["customer"]))
+        or combo_months[(combo_months["item"] == item) & (combo_months["customer"] == customer)]["month_count"].values[0] < MIN_TRAINING_MONTHS
+    ]
+    if combos_in_history_but_insufficient:
+        logger.info(f"Combos in history but < {MIN_TRAINING_MONTHS} months: {len(combos_in_history_but_insufficient)}")
+        for item, customer in combos_in_history_but_insufficient[:10]:
+            month_count = 0
+            match = combo_months[(combo_months["item"] == item) & (combo_months["customer"] == customer)]
+            if len(match) > 0:
+                month_count = match["month_count"].values[0]
+            logger.info(f"  {item} + {customer}: {month_count} months")
+
     sufficient_combos = combo_months[combo_months["month_count"] >= MIN_TRAINING_MONTHS]
     sufficient_combos = sufficient_combos[
         sufficient_combos.apply(
@@ -279,9 +302,24 @@ def run_baseline_prediction(
                 )
                 feat_tensor = torch.FloatTensor(feat_scaled).unsqueeze(0).to(device)
 
-                tft_pred = model(qty_tensor, feat_tensor).cpu().numpy()
-                tft_pred = qty_scaler.inverse_transform(tft_pred.reshape(-1, 1))[0, 0]
+                tft_pred_raw = model(qty_tensor, feat_tensor).cpu().numpy()
+                tft_pred = qty_scaler.inverse_transform(tft_pred_raw.reshape(-1, 1))[0, 0]
+                tft_pred_original = tft_pred
                 tft_pred = max(0, tft_pred)
+
+                # Log when tft_pred is clipped to 0
+                if tft_pred_original < 0:
+                    logger.warning(
+                        f"tft_pred clipped: {item}+{customer} month={month} "
+                        f"raw={tft_pred_raw[0]:.4f} original={tft_pred_original:.2f} -> 0"
+                    )
+                    # Log history stats for this combo
+                    hist_stats = combo_data["quantity"].describe()
+                    logger.warning(
+                        f"  History: mean={hist_stats['mean']:.1f}, "
+                        f"min={hist_stats['min']:.1f}, max={hist_stats['max']:.1f}, "
+                        f"count={hist_stats['count']:.0f}"
+                    )
 
                 # Blend with baseline
                 final_pred = (
@@ -346,6 +384,11 @@ def run_baseline_prediction(
     os.makedirs(output_dir, exist_ok=True)
 
     df_predictions = pd.DataFrame(predictions)
+
+    # Save main forecast CSV
+    csv_path = os.path.join(output_dir, "forecast.csv")
+    df_predictions.to_csv(csv_path, index=False, encoding="utf-8-sig")
+    logger.info(f"Saved forecast to {csv_path}")
 
     # Wide format - create combined year-month key
     df_predictions["ym"] = (
@@ -446,30 +489,6 @@ def run_baseline_prediction(
     # Method stats
     method_counts = df_predictions["method"].value_counts().to_dict()
     method_stats = {k: int(v) for k, v in method_counts.items()}
-
-    # Summary
-    summary = {
-        "total_records": len(df_predictions),
-        "total_combos": len(df_predictions.groupby(["item", "customer"])),
-        "tft_with_baseline_records": len(
-            df_predictions[df_predictions["method"] == "TFT_with_baseline"]
-        ),
-        "baseline_only_records": len(
-            df_predictions[df_predictions["method"] == "baseline_only"]
-        ),
-        "tft_pred_nonzero": len(
-            df_predictions[
-                df_predictions["tft_pred"].notna() & (df_predictions["tft_pred"] > 0)
-            ]
-        ),
-        "tft_pred_zero": len(
-            df_predictions[
-                df_predictions["tft_pred"].notna() & (df_predictions["tft_pred"] == 0)
-            ]
-        ),
-        "final_pred_nonzero": len(df_predictions[df_predictions["quantity"] > 0]),
-        "final_pred_zero": len(df_predictions[df_predictions["quantity"] == 0]),
-    }
 
     # Build monthly totals with year-month keys
     monthly_totals = {}

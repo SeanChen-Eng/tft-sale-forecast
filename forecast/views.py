@@ -134,13 +134,15 @@ def job_status(request, job_id):
     job = get_object_or_404(ForecastJob, id=job_id)
 
     if request.headers.get("x-requested-with") == "XMLHttpRequest":
-        # AJAX polling - return JSON
         progress_data = cache.get(f"job_progress_{job_id}", {})
+        response_message = progress_data.get("message", "")
+        if job.status == "failed" and job.message:
+            response_message = job.message
         return JsonResponse(
             {
                 "status": job.status,
                 "progress": job.progress or progress_data.get("progress", 0),
-                "message": progress_data.get("message", ""),
+                "message": response_message,
                 "is_complete": job.status in ("completed", "failed"),
             }
         )

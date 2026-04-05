@@ -4,9 +4,12 @@ Data Loading Module for Baseline-Aware TFT Forecast
 Handles loading and merging of actual sales data and baseline forecasts.
 """
 
+import logging
 import pandas as pd
 import numpy as np
 from typing import Tuple, Set
+
+logger = logging.getLogger(__name__)
 
 
 # ==================== Customer Corrections ====================
@@ -199,6 +202,20 @@ class DataMerger:
 
         combos_with_history = baseline_combos & actual_combos
         combos_baseline_only = baseline_combos - actual_combos
+
+        # Log combo statistics
+        logger.info(f"=== Combo Statistics ===")
+        logger.info(f"Baseline combos: {len(baseline_combos)}")
+        logger.info(f"Actual combos (with history): {len(actual_combos)}")
+        logger.info(f"Combos with history (intersection): {len(combos_with_history)}")
+        logger.info(f"Combos baseline-only (no actual): {len(combos_baseline_only)}")
+
+        # Log combos in actual but not in baseline
+        actual_not_in_baseline = actual_combos - baseline_combos
+        if actual_not_in_baseline:
+            logger.info(f"Combos in actual but NOT in baseline: {len(actual_not_in_baseline)}")
+            for item, customer in list(actual_not_in_baseline)[:10]:
+                logger.info(f"  {item} + {customer}")
 
         predict_df = baseline_df.copy()
 
