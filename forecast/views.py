@@ -134,13 +134,15 @@ def job_status(request, job_id):
     job = get_object_or_404(ForecastJob, id=job_id)
 
     if request.headers.get("x-requested-with") == "XMLHttpRequest":
-        # AJAX polling - return JSON
         progress_data = cache.get(f"job_progress_{job_id}", {})
+        response_message = progress_data.get("message", "")
+        if job.status == "failed" and job.message:
+            response_message = job.message
         return JsonResponse(
             {
                 "status": job.status,
                 "progress": job.progress or progress_data.get("progress", 0),
-                "message": progress_data.get("message", ""),
+                "message": response_message,
                 "is_complete": job.status in ("completed", "failed"),
             }
         )
@@ -166,19 +168,19 @@ def download(request, job_id, file_type):
         return FileResponse(
             job.result_csv.open("rb"),
             as_attachment=True,
-            filename=f"forecast_{job.original_filename}.csv",
+            filename="forecast.csv",
         )
     elif file_type == "wide_csv" and job.result_wide_csv:
         return FileResponse(
             job.result_wide_csv.open("rb"),
             as_attachment=True,
-            filename=f"forecast_wide_{job.original_filename}.csv",
+            filename="forecast_wide.csv",
         )
     elif file_type == "baseline_csv" and job.result_baseline_csv:
         return FileResponse(
             job.result_baseline_csv.open("rb"),
             as_attachment=True,
-            filename=f"forecast_vs_baseline_{job.original_filename}.csv",
+            filename="forecast_vs_baseline.csv",
         )
 
     return redirect("forecast:result", job_id=job_id)
@@ -209,21 +211,10 @@ def download_log(request, job_id):
     if not job.training_log:
         return redirect("forecast:result", job_id=job_id)
 
-    md_content = f"""# Training Log - {job.original_filename}
-
-**Job ID:** {job.id}
-**Date:** {job.created_at}
-**Status:** {job.status}
-
----
-
-```
-{job.training_log}
-```
-"""
-
     from django.http import HttpResponse
 
-    response = HttpResponse(md_content, content_type="text/markdown; charset=utf-8")
-    response["Content-Disposition"] = f'attachment; filename="training_log_{job.id}.md"'
+    response = HttpResponse(job.training_log, content_type="text/plain; charset=utf-8")
+    response["Content-Disposition"] = (
+        f'attachment; filename="training_log_{job.id}.txt"'
+    )
     return response

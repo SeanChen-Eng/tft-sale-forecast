@@ -4,9 +4,12 @@ Data Loading Module for Baseline-Aware TFT Forecast
 Handles loading and merging of actual sales data and baseline forecasts.
 """
 
+import logging
 import pandas as pd
 import numpy as np
 from typing import Tuple, Set
+
+logger = logging.getLogger(__name__)
 
 
 # ==================== Customer Corrections ====================
@@ -200,26 +203,31 @@ class DataMerger:
         combos_with_history = baseline_combos & actual_combos
         combos_baseline_only = baseline_combos - actual_combos
 
+        # Log combo statistics
+        logger.info(f"=== Combo Statistics ===")
+        logger.info(f"Baseline combos: {len(baseline_combos)}")
+        logger.info(f"Actual combos (with history): {len(actual_combos)}")
+        logger.info(f"Combos with history (intersection): {len(combos_with_history)}")
+        logger.info(f"Combos baseline-only (no actual): {len(combos_baseline_only)}")
+
+        # Log combos in actual but not in baseline
+        actual_not_in_baseline = actual_combos - baseline_combos
+        if actual_not_in_baseline:
+            logger.info(f"Combos in actual but NOT in baseline: {len(actual_not_in_baseline)}")
+            for item, customer in list(actual_not_in_baseline)[:10]:
+                logger.info(f"  {item} + {customer}")
+
         predict_df = baseline_df.copy()
 
-        # Training data: actual historical data (2024-2025 + 2026 Q1)
+        # Training data: ONLY actual historical data (2024-2025 + 2026 Q1)
+        # Do NOT include baseline data for training - this prevents the model
+        # from learning fake patterns from human-generated baseline forecasts
         train_df = actual_df.copy()
         train_df["baseline_qty"] = 0.0
 
-        # Add baseline data for combos with history (2026 Q2-Q4)
-        # This allows model to learn baseline → actual relationship
-        baseline_with_history = baseline_df[
-            baseline_df.apply(
-                lambda row: (row["item"], row["customer"]) in combos_with_history,
-                axis=1,
-            )
-        ]
-
-        if len(baseline_with_history) > 0:
-            baseline_with_history = baseline_with_history.copy()
-            baseline_with_history["year"] = 2026
-            baseline_with_history["quantity"] = 0.0
-            train_df = pd.concat([train_df, baseline_with_history], ignore_index=True)
+        # Note: Baseline data is ONLY used during prediction phase for blending,
+        # NOT as a training feature. This ensures TFT learns real sales patterns
+        # without being biased by artificial baseline values.
 
         return {
             "train_df": train_df,

@@ -25,7 +25,7 @@ from forecast.services.predictor import (
     add_time_features,
     prepare_sequences,
     update_progress,
-    BASELINE_FEATURE_COLS,
+    TRAIN_FEATURE_COLS,
     MIN_TRAINING_MONTHS,
     SEQ_LEN,
     NUM_EPOCHS,
@@ -34,8 +34,58 @@ from forecast.services.predictor import (
     HIDDEN_SIZE,
     NUM_HEADS,
     DROPOUT,
-    BASELINE_WEIGHT,
+    SPARSE_WEIGHT_MULTIPLIER,
 )
+
+
+def _calculate_smart_blend_weight(
+    hist_mean: float,
+    hist_std: float,
+    nonzero_ratio: float,
+    base_baseline_weight: float,
+) -> float:
+    """
+    Calculate smart blend weight based on data quality.
+    
+    Strategy:
+    - Stable sequences (low volatility, high density): TFT weight higher
+    - Sparse sequences (many zeros): baseline weight higher
+    - High volatility sequences: moderate blend
+    
+    Args:
+        hist_mean: Historical mean quantity
+        hist_std: Historical standard deviation
+        nonzero_ratio: Ratio of non-zero months
+        base_baseline_weight: User-specified base baseline weight
+        
+    Returns:
+        Adjusted baseline weight for blending
+    """
+    # Coefficient of variation (volatility measure)
+    cv = hist_std / max(hist_mean, 1) if hist_mean > 0 else 0
+    
+    # Stability score: lower CV and higher density = more stable
+    stability_score = (1 - min(cv, 2) / 2) * nonzero_ratio
+    
+    # Adjust baseline weight based on stability
+    # - High stability (score > 0.7): reduce baseline weight (TFT learned well)
+    # - Low stability (score < 0.3): increase baseline weight (trust human more)
+    # - Moderate: use base weight
+    
+    if stability_score > 0.7:
+        # Stable sequence: TFT learned patterns well, reduce baseline reliance
+        adjustment = -0.15
+    elif stability_score < 0.3:
+        # Unstable/sparse sequence: TFT struggles, trust baseline more
+        adjustment = +0.15
+    else:
+        # Moderate: slight adjustment
+        adjustment = (0.5 - stability_score) * 0.2
+    
+    # Apply adjustment, clamped to [0.2, 0.8]
+    adjusted_weight = max(0.2, min(0.8, base_baseline_weight + adjustment))
+    
+    return adjusted_weight
 
 
 def run_baseline_prediction(
@@ -55,13 +105,16 @@ def run_baseline_prediction(
         baseline_file_path: Path to baseline forecast Excel file
         predict_months: Number of months to predict (4-12, max 9)
         output_dir: Directory to save results
-        baseline_weight: Weight for baseline in blend (0-1), default 0.7
+        baseline_weight: Base weight for baseline in blend (0-1), default 0.7
+                        Actual weight is adjusted dynamically based on data quality.
 
     Returns:
         tuple: (csv_path, wide_csv_path, summary_dict)
     """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    feature_cols = BASELINE_FEATURE_COLS
+    # Use TRAIN_FEATURE_COLS (without baseline) for training
+    # This ensures TFT learns real sales patterns, not artificial baseline patterns
+    feature_cols = TRAIN_FEATURE_COLS
 
     # --- Step 1: Load and prepare data ---
     update_progress(job_id, 5, "Loading actual sales data...")
@@ -71,6 +124,18 @@ def run_baseline_prediction(
 
     actual_df = actual_loader.load(actual_file_path)
     baseline_df = baseline_loader.load(baseline_file_path)
+
+    # Determine prediction period based on actual data
+    last_year = int(actual_df["year"].max())
+    last_month = int(actual_df[actual_df["year"] == last_year]["month"].max())
+    pred_start = last_month + 1
+    pred_year = last_year
+    if pred_start > 12:
+        pred_start = 1
+        pred_year = last_year + 1
+    pred_end = pred_start + predict_months - 1
+    if pred_end > 12:
+        pred_end = 12
 
     data = merger.prepare_training_data(actual_df, baseline_df)
     train_df = data["train_df"]
@@ -86,6 +151,11 @@ def run_baseline_prediction(
     update_progress(
         job_id,
         12,
+        f"Last historical: {last_year}-{last_month:02d}, predicting {predict_months} months",
+    )
+    update_progress(
+        job_id,
+        12,
         f"Combos with history: {len(combos_with_history)}, baseline-only: {len(combos_baseline_only)}",
     )
 
@@ -96,6 +166,29 @@ def run_baseline_prediction(
     combo_months = (
         train_df.groupby(["item", "customer"]).size().reset_index(name="month_count")
     )
+
+    # Log combos with insufficient months
+    insufficient_combos = combo_months[combo_months["month_count"] < MIN_TRAINING_MONTHS]
+    if len(insufficient_combos) > 0:
+        logger.info(f"Combos with < {MIN_TRAINING_MONTHS} months: {len(insufficient_combos)}")
+        for _, r in insufficient_combos.head(10).iterrows():
+            logger.info(f"  {r['item']} + {r['customer']}: {r['month_count']} months")
+
+    # Log combos in combos_with_history but with insufficient months
+    combos_in_history_but_insufficient = [
+        (item, customer) for item, customer in combos_with_history
+        if (item, customer) not in set(zip(combo_months["item"], combo_months["customer"]))
+        or combo_months[(combo_months["item"] == item) & (combo_months["customer"] == customer)]["month_count"].values[0] < MIN_TRAINING_MONTHS
+    ]
+    if combos_in_history_but_insufficient:
+        logger.info(f"Combos in history but < {MIN_TRAINING_MONTHS} months: {len(combos_in_history_but_insufficient)}")
+        for item, customer in combos_in_history_but_insufficient[:10]:
+            month_count = 0
+            match = combo_months[(combo_months["item"] == item) & (combo_months["customer"] == customer)]
+            if len(match) > 0:
+                month_count = match["month_count"].values[0]
+            logger.info(f"  {item} + {customer}: {month_count} months")
+
     sufficient_combos = combo_months[combo_months["month_count"] >= MIN_TRAINING_MONTHS]
     sufficient_combos = sufficient_combos[
         sufficient_combos.apply(
@@ -119,7 +212,7 @@ def run_baseline_prediction(
         f"Quantity stats: min={train_qty.min():.1f}, max={train_qty.max():.1f}, mean={train_qty.mean():.1f}"
     )
 
-    X_qty, X_feat, y, _ = prepare_sequences(
+    X_qty, X_feat, y, _, weights = prepare_sequences(
         train_df, sufficient_combos, SEQ_LEN, feature_cols
     )
 
@@ -141,6 +234,7 @@ def run_baseline_prediction(
         torch.FloatTensor(X_qty_scaled).unsqueeze(-1),
         torch.FloatTensor(X_feat_scaled),
         torch.FloatTensor(y_scaled),
+        torch.FloatTensor(weights),
     )
     train_loader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True)
     update_progress(job_id, 30, f"Training sequences: {len(X_qty)}")
@@ -164,13 +258,15 @@ def run_baseline_prediction(
 
     for epoch in range(total_epochs):
         total_loss = 0
-        for batch_qty, batch_feat, batch_y in train_loader:
+        for batch_qty, batch_feat, batch_y, batch_weight in train_loader:
             batch_qty = batch_qty.to(device)
             batch_feat = batch_feat.to(device)
             batch_y = batch_y.to(device)
+            batch_weight = batch_weight.to(device)
             optimizer.zero_grad()
             outputs = model(batch_qty, batch_feat)
-            loss = criterion(outputs, batch_y)
+            # Weighted MSE loss for sparse sequence emphasis
+            loss = (batch_weight * (outputs - batch_y) ** 2).mean()
             loss.backward()
             optimizer.step()
             total_loss += loss.item()
@@ -200,15 +296,30 @@ def run_baseline_prediction(
     # --- Step 4: Two-tier prediction ---
     model.eval()
     predictions = []
-    pred_start = 4
-    pred_end = min(12, pred_start + predict_months - 1)
-    max_year = 2026
 
     # Build baseline lookup
     baseline_lookup = {}
     for _, row in baseline_df.iterrows():
         key = (row["item"], row["customer"], row["month"])
         baseline_lookup[key] = row["baseline_qty"]
+
+    # Pre-compute historical statistics for each combo (for smart blending)
+    combo_history_stats = {}
+    for _, row in sufficient_combos.iterrows():
+        item, customer = row["item"], row["customer"]
+        combo_data = train_df[
+            (train_df["item"] == item) & (train_df["customer"] == customer)
+        ]
+        qty_vals = combo_data["quantity"].values
+        hist_mean = np.mean(qty_vals)
+        hist_std = np.std(qty_vals)
+        nonzero_ratio = np.sum(qty_vals > 0) / len(qty_vals)
+        combo_history_stats[(item, customer)] = {
+            "mean": hist_mean,
+            "std": hist_std,
+            "nonzero_ratio": nonzero_ratio,
+            "sparse_item": 1 if nonzero_ratio < 0.5 else 0,
+        }
 
     total_combos = len(combos_with_history) + len(combos_baseline_only)
     combo_idx = 0
@@ -233,9 +344,26 @@ def run_baseline_prediction(
             current_feat = feat_matrix[-SEQ_LEN:].copy()
             current_baseline = baseline_vals[-SEQ_LEN:].copy()
 
-            for month in range(pred_start, pred_end + 1):
+            # Get pre-computed stats for this combo
+            stats = combo_history_stats.get(
+                (item, customer), 
+                {"mean": 0, "std": 0, "nonzero_ratio": 0, "sparse_item": 0}
+            )
+            hist_mean = stats["mean"]
+            hist_std = stats["std"]
+            nonzero_ratio = stats["nonzero_ratio"]
+            sparse_item = stats["sparse_item"]
+
+            for pred_idx in range(predict_months):
+                month = pred_start + pred_idx
+                year = pred_year
+                if month > 12:
+                    month = month - 12
+                    year = pred_year + 1
+
                 baseline = baseline_lookup.get((item, customer, month), 0)
 
+                # Prediction features use TRAIN_FEATURE_COLS (no baseline dependency)
                 month_features = {
                     "month": month,
                     "quarter": (month - 1) // 3 + 1,
@@ -243,7 +371,8 @@ def run_baseline_prediction(
                     "is_low_season": 1 if month in [1, 2, 3] else 0,
                     "is_year_end": 1 if month in [11, 12] else 0,
                     "is_spring_festival": 1 if month in [2, 3] else 0,
-                    "baseline_qty": baseline,
+                    "sparse_item": sparse_item,
+                    "yoy_growth_rate": 0.0,  # Default for prediction months
                 }
                 next_feat = np.array([[month_features[col] for col in feature_cols]])
 
@@ -259,25 +388,46 @@ def run_baseline_prediction(
                 )
                 feat_tensor = torch.FloatTensor(feat_scaled).unsqueeze(0).to(device)
 
-                tft_pred = model(qty_tensor, feat_tensor).cpu().numpy()
-                tft_pred = qty_scaler.inverse_transform(tft_pred.reshape(-1, 1))[0, 0]
-                tft_pred = max(0, tft_pred)
+                tft_pred_raw = model(qty_tensor, feat_tensor).cpu().numpy()
+                tft_pred = qty_scaler.inverse_transform(tft_pred_raw.reshape(-1, 1))[0, 0]
+                tft_pred_original = tft_pred
 
-                # Blend with baseline
+                # Post-processing: use historical mean when tft_pred < 0
+                if tft_pred_original < 0:
+                    # Use historical mean as fallback (capped at reasonable range)
+                    fallback_value = max(0, hist_mean) if hist_mean > 0 else baseline
+                    logger.warning(
+                        f"tft_pred negative: {item}+{customer} month={month} "
+                        f"raw={tft_pred_raw[0]:.4f} original={tft_pred_original:.2f} "
+                        f"-> fallback={fallback_value:.2f} (hist_mean={hist_mean:.1f})"
+                    )
+                    tft_pred = fallback_value
+                else:
+                    tft_pred = max(0, tft_pred)
+
+                # Smart blending: adjust weight based on data quality
+                smart_baseline_weight = _calculate_smart_blend_weight(
+                    hist_mean=hist_mean,
+                    hist_std=hist_std,
+                    nonzero_ratio=nonzero_ratio,
+                    base_baseline_weight=baseline_weight,
+                )
                 final_pred = (
-                    baseline_weight * tft_pred + (1 - baseline_weight) * baseline
+                    smart_baseline_weight * tft_pred + (1 - smart_baseline_weight) * baseline
                 )
 
                 predictions.append(
                     {
                         "item": item,
                         "customer": customer,
-                        "year": max_year,
+                        "year": year,
                         "month": month,
                         "quantity": round(final_pred, 2),
                         "method": "TFT_with_baseline",
                         "baseline_qty": baseline,
                         "tft_pred": round(tft_pred, 2),
+                        "blend_weight": round(smart_baseline_weight, 2),
+                        "nonzero_ratio": round(nonzero_ratio, 2),
                     }
                 )
 
@@ -301,16 +451,22 @@ def run_baseline_prediction(
         month = row["month"]
         baseline = row["baseline_qty"]
 
+        year = pred_year
+        if month < pred_start:
+            year = pred_year + 1
+
         predictions.append(
             {
                 "item": item,
                 "customer": customer,
-                "year": max_year,
+                "year": year,
                 "month": month,
                 "quantity": round(baseline, 2),
                 "method": "baseline_only",
                 "baseline_qty": baseline,
                 "tft_pred": None,
+                "blend_weight": 0.0,  # 100% baseline
+                "nonzero_ratio": None,
             }
         )
 
@@ -322,16 +478,23 @@ def run_baseline_prediction(
     os.makedirs(output_dir, exist_ok=True)
 
     df_predictions = pd.DataFrame(predictions)
-    csv_path = os.path.join(output_dir, "forecast_monthly.csv")
-    df_predictions.to_csv(csv_path, index=False, encoding="utf-8-sig")
 
-    # Wide format
+    # Save main forecast CSV
+    csv_path = os.path.join(output_dir, "forecast.csv")
+    df_predictions.to_csv(csv_path, index=False, encoding="utf-8-sig")
+    logger.info(f"Saved forecast to {csv_path}")
+
+    # Wide format - create combined year-month key
+    df_predictions["ym"] = (
+        df_predictions["year"].astype(str)
+        + "-"
+        + df_predictions["month"].astype(str).str.zfill(2)
+    )
     df_wide = df_predictions.pivot_table(
-        index=["item", "customer"], columns="month", values="quantity", aggfunc="sum"
+        index=["item", "customer"], columns="ym", values="quantity", aggfunc="sum"
     ).reset_index()
-    month_cols = [f"{max_year}-{m:02d}" for m in range(pred_start, pred_end + 1)]
-    df_wide.columns = ["item", "customer"] + month_cols
-    wide_csv_path = os.path.join(output_dir, "forecast_monthly_wide.csv")
+    df_wide.columns = ["item", "customer"] + list(df_wide.columns[2:])
+    wide_csv_path = os.path.join(output_dir, "forecast_wide.csv")
     df_wide.to_csv(wide_csv_path, index=False, encoding="utf-8-sig")
 
     # Generate baseline comparison CSV
@@ -351,6 +514,8 @@ def run_baseline_prediction(
                 "method",
                 "baseline_qty",
                 "tft_pred",
+                "blend_weight",
+                "nonzero_ratio",
             ]
         ],
         on=["item", "customer", "month"],
@@ -400,7 +565,7 @@ def run_baseline_prediction(
     )
 
     baseline_totals = baseline_df.groupby("month")["baseline_qty"].sum().to_dict()
-    baseline_totals = {int(k): float(v) for k, v in baseline_totals.items()}
+    baseline_totals = {str(k): float(v) for k, v in sorted(baseline_totals.items())}
 
     # Calculate diff stats
     diff_values = baseline_compare["difference"].dropna()
@@ -421,7 +586,28 @@ def run_baseline_prediction(
     method_counts = df_predictions["method"].value_counts().to_dict()
     method_stats = {k: int(v) for k, v in method_counts.items()}
 
-    # Summary
+    # Build monthly totals with year-month keys
+    monthly_totals = {}
+    for _, row in df_predictions.iterrows():
+        key = f"{row['year']}-{int(row['month']):02d}"
+        monthly_totals[key] = monthly_totals.get(key, 0) + row["quantity"]
+
+    # Build baseline totals with year-month keys
+    baseline_totals = {}
+    for _, row in baseline_df.iterrows():
+        key = f"2026-{int(row['month']):02d}"
+        baseline_totals[key] = baseline_totals.get(key, 0) + row["baseline_qty"]
+
+    # Build predict_months list with year-month keys
+    predict_months_list = []
+    for i in range(predict_months):
+        m = pred_start + i
+        y = pred_year
+        if m > 12:
+            m = m - 12
+            y = pred_year + 1
+        predict_months_list.append(f"{y}-{m:02d}")
+
     summary = {
         "total_records": len(df_predictions),
         "total_combos": len(df_predictions.groupby(["item", "customer"])),
@@ -443,12 +629,10 @@ def run_baseline_prediction(
         ),
         "final_pred_nonzero": len(df_predictions[df_predictions["quantity"] > 0]),
         "final_pred_zero": len(df_predictions[df_predictions["quantity"] == 0]),
-        "monthly_totals": {
-            int(m): float(qty)
-            for m, qty in df_predictions.groupby("month")["quantity"].sum().items()
-        },
+        "monthly_totals": monthly_totals,
         "baseline_totals": baseline_totals,
-        "predict_months": list(range(pred_start, pred_end + 1)),
+        "predict_year": pred_year,
+        "predict_months": predict_months_list,
         "baseline_weight": baseline_weight,
         "method_stats": method_stats,
         "diff_stats": diff_stats,
