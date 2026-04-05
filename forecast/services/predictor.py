@@ -302,15 +302,26 @@ def run_prediction(
 
     update_progress(job_id, 70, "Model training complete.")
 
+    # Determine prediction period based on actual data
+    last_year = max_year
+    last_month = int(df_monthly[df_monthly["year"] == last_year]["month"].max())
+    pred_start = last_month + 1
+    pred_year = last_year
+    if pred_start > 12:
+        pred_start = 1
+        pred_year = last_year + 1
+
     # --- Step 6: Predict ---
     model.eval()
     predictions = []
-    pred_start = 4  # April
-    pred_end = min(12, pred_start + predict_months - 1)
     total_combos = len(sufficient_combos) + len(insufficient_combos)
     combo_idx = 0
 
-    update_progress(job_id, 72, f"Predicting for {total_combos} combinations...")
+    update_progress(
+        job_id,
+        72,
+        f"Last historical: {last_year}-{last_month:02d}, predicting {predict_months} months...",
+    )
 
     with torch.no_grad():
         for _, row in sufficient_combos.iterrows():
@@ -326,7 +337,13 @@ def run_prediction(
             current_feat = feat_matrix[-SEQ_LEN:].copy()
             trend_factor = trend_factors.get((item, customer), 1.0)
 
-            for month in range(pred_start, pred_end + 1):
+            for pred_idx in range(predict_months):
+                month = pred_start + pred_idx
+                year = pred_year
+                if month > 12:
+                    month = month - 12
+                    year = pred_year + 1
+
                 month_features = {
                     "month": month,
                     "quarter": (month - 1) // 3 + 1,
@@ -364,7 +381,7 @@ def run_prediction(
                     {
                         "item": item,
                         "customer": customer,
-                        "year": max_year,
+                        "year": year,
                         "month": month,
                         "quantity": round(pred, 2),
                         "method": "TFT_with_trend",
@@ -389,7 +406,13 @@ def run_prediction(
         ]
         trend_factor = trend_factors.get((item, customer), 1.0)
 
-        for month in range(pred_start, pred_end + 1):
+        for pred_idx in range(predict_months):
+            month = pred_start + pred_idx
+            year = pred_year
+            if month > 12:
+                month = month - 12
+                year = pred_year + 1
+
             hist_data = combo_last[combo_last["month"] == month]
             if len(hist_data) > 0:
                 pred = float(hist_data["quantity"].values[0])
@@ -402,7 +425,7 @@ def run_prediction(
                 {
                     "item": item,
                     "customer": customer,
-                    "year": max_year,
+                    "year": year,
                     "month": month,
                     "quantity": round(pred, 2),
                     "method": "Historical_with_trend",
@@ -419,6 +442,18 @@ def run_prediction(
     os.makedirs(output_dir, exist_ok=True)
 
     df_predictions = pd.DataFrame(predictions)
+
+    # Generate month columns for wide format with year transition support
+    df_predictions["ym"] = (
+        df_predictions["year"].astype(str)
+        + "-"
+        + df_predictions["month"].astype(str).str.zfill(2)
+    )
+    df_wide = df_predictions.pivot_table(
+        index=["item", "customer"], columns="ym", values="quantity", aggfunc="sum"
+    ).reset_index()
+    df_wide.columns = ["item", "customer"] + list(df_wide.columns[2:])
+
     csv_path = os.path.join(output_dir, "forecast.csv")
     df_predictions.to_csv(csv_path, index=False, encoding="utf-8-sig")
 
@@ -432,20 +467,39 @@ def run_prediction(
         "tft_records": len(
             df_predictions[df_predictions["method"] == "TFT_with_trend"]
         ),
+    }
+
+    # Build monthly totals with year-month keys
+    monthly_totals = {}
+    for _, row in df_predictions.iterrows():
+        key = f"{row['year']}-{int(row['month']):02d}"
+        monthly_totals[key] = monthly_totals.get(key, 0) + row["quantity"]
+
+    # Build predict_months list with year-month keys
+    predict_months_list = []
+    for i in range(predict_months):
+        m = pred_start + i
+        y = pred_year
+        if m > 12:
+            m = m - 12
+            y = pred_year + 1
+        predict_months_list.append(f"{y}-{m:02d}")
+
+    summary = {
+        "total_records": len(df_predictions),
+        "total_combos": len(df_predictions.groupby(["item", "customer"])),
+        "tft_records": len(
+            df_predictions[df_predictions["method"] == "TFT_with_trend"]
+        ),
         "historical_records": len(
             df_predictions[df_predictions["method"] == "Historical_with_trend"]
         ),
-        "monthly_totals": {
-            str(m): float(qty)
-            for m, qty in sorted(
-                df_predictions.groupby("month")["quantity"].sum().items()
-            )
-        },
-        "predict_year": max_year,
+        "monthly_totals": monthly_totals,
+        "predict_year": pred_year,
         "avg_trend_factor": float(np.mean(list(trend_factors.values())))
         if trend_factors
         else None,
-        "predict_months": list(range(pred_start, pred_end + 1)),
+        "predict_months": predict_months_list,
     }
 
     update_progress(job_id, 100, "Forecast complete!")

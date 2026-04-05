@@ -71,7 +71,7 @@
             </tr>
         </thead>
         <tbody>
-            {% for month, qty in summary.monthly_totals.items %}
+            {% for month, qty in summary.monthly_totals.items|sort %}
             <tr>
                 <td>{{ month|format_month }}</td>
                 <td style="text-align:right;"><strong>{{ qty|floatformat:0|intcomma }}</strong></td>

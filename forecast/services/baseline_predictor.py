@@ -72,6 +72,18 @@ def run_baseline_prediction(
     actual_df = actual_loader.load(actual_file_path)
     baseline_df = baseline_loader.load(baseline_file_path)
 
+    # Determine prediction period based on actual data
+    last_year = int(actual_df["year"].max())
+    last_month = int(actual_df[actual_df["year"] == last_year]["month"].max())
+    pred_start = last_month + 1
+    pred_year = last_year
+    if pred_start > 12:
+        pred_start = 1
+        pred_year = last_year + 1
+    pred_end = pred_start + predict_months - 1
+    if pred_end > 12:
+        pred_end = 12
+
     data = merger.prepare_training_data(actual_df, baseline_df)
     train_df = data["train_df"]
     predict_df = data["predict_df"]
@@ -82,6 +94,11 @@ def run_baseline_prediction(
         job_id,
         10,
         f"Loaded {len(actual_df):,} actual records, {len(baseline_df):,} baseline records",
+    )
+    update_progress(
+        job_id,
+        12,
+        f"Last historical: {last_year}-{last_month:02d}, predicting {predict_months} months",
     )
     update_progress(
         job_id,
@@ -200,9 +217,6 @@ def run_baseline_prediction(
     # --- Step 4: Two-tier prediction ---
     model.eval()
     predictions = []
-    pred_start = 4
-    pred_end = min(12, pred_start + predict_months - 1)
-    max_year = 2026
 
     # Build baseline lookup
     baseline_lookup = {}
@@ -233,7 +247,13 @@ def run_baseline_prediction(
             current_feat = feat_matrix[-SEQ_LEN:].copy()
             current_baseline = baseline_vals[-SEQ_LEN:].copy()
 
-            for month in range(pred_start, pred_end + 1):
+            for pred_idx in range(predict_months):
+                month = pred_start + pred_idx
+                year = pred_year
+                if month > 12:
+                    month = month - 12
+                    year = pred_year + 1
+
                 baseline = baseline_lookup.get((item, customer, month), 0)
 
                 month_features = {
@@ -272,7 +292,7 @@ def run_baseline_prediction(
                     {
                         "item": item,
                         "customer": customer,
-                        "year": max_year,
+                        "year": year,
                         "month": month,
                         "quantity": round(final_pred, 2),
                         "method": "TFT_with_baseline",
@@ -301,11 +321,15 @@ def run_baseline_prediction(
         month = row["month"]
         baseline = row["baseline_qty"]
 
+        year = pred_year
+        if month < pred_start:
+            year = pred_year + 1
+
         predictions.append(
             {
                 "item": item,
                 "customer": customer,
-                "year": max_year,
+                "year": year,
                 "month": month,
                 "quantity": round(baseline, 2),
                 "method": "baseline_only",
@@ -322,15 +346,17 @@ def run_baseline_prediction(
     os.makedirs(output_dir, exist_ok=True)
 
     df_predictions = pd.DataFrame(predictions)
-    csv_path = os.path.join(output_dir, "forecast.csv")
-    df_predictions.to_csv(csv_path, index=False, encoding="utf-8-sig")
 
-    # Wide format
+    # Wide format - create combined year-month key
+    df_predictions["ym"] = (
+        df_predictions["year"].astype(str)
+        + "-"
+        + df_predictions["month"].astype(str).str.zfill(2)
+    )
     df_wide = df_predictions.pivot_table(
-        index=["item", "customer"], columns="month", values="quantity", aggfunc="sum"
+        index=["item", "customer"], columns="ym", values="quantity", aggfunc="sum"
     ).reset_index()
-    month_cols = [f"{max_year}-{m:02d}" for m in range(pred_start, pred_end + 1)]
-    df_wide.columns = ["item", "customer"] + month_cols
+    df_wide.columns = ["item", "customer"] + list(df_wide.columns[2:])
     wide_csv_path = os.path.join(output_dir, "forecast_wide.csv")
     df_wide.to_csv(wide_csv_path, index=False, encoding="utf-8-sig")
 
@@ -443,15 +469,55 @@ def run_baseline_prediction(
         ),
         "final_pred_nonzero": len(df_predictions[df_predictions["quantity"] > 0]),
         "final_pred_zero": len(df_predictions[df_predictions["quantity"] == 0]),
-        "monthly_totals": {
-            str(m): float(qty)
-            for m, qty in sorted(
-                df_predictions.groupby("month")["quantity"].sum().items()
-            )
-        },
+    }
+
+    # Build monthly totals with year-month keys
+    monthly_totals = {}
+    for _, row in df_predictions.iterrows():
+        key = f"{row['year']}-{int(row['month']):02d}"
+        monthly_totals[key] = monthly_totals.get(key, 0) + row["quantity"]
+
+    # Build baseline totals with year-month keys
+    baseline_totals = {}
+    for _, row in baseline_df.iterrows():
+        key = f"2026-{int(row['month']):02d}"
+        baseline_totals[key] = baseline_totals.get(key, 0) + row["baseline_qty"]
+
+    # Build predict_months list with year-month keys
+    predict_months_list = []
+    for i in range(predict_months):
+        m = pred_start + i
+        y = pred_year
+        if m > 12:
+            m = m - 12
+            y = pred_year + 1
+        predict_months_list.append(f"{y}-{m:02d}")
+
+    summary = {
+        "total_records": len(df_predictions),
+        "total_combos": len(df_predictions.groupby(["item", "customer"])),
+        "tft_with_baseline_records": len(
+            df_predictions[df_predictions["method"] == "TFT_with_baseline"]
+        ),
+        "baseline_only_records": len(
+            df_predictions[df_predictions["method"] == "baseline_only"]
+        ),
+        "tft_pred_nonzero": len(
+            df_predictions[
+                df_predictions["tft_pred"].notna() & (df_predictions["tft_pred"] > 0)
+            ]
+        ),
+        "tft_pred_zero": len(
+            df_predictions[
+                df_predictions["tft_pred"].notna() & (df_predictions["tft_pred"] == 0)
+            ]
+        ),
+        "final_pred_nonzero": len(df_predictions[df_predictions["quantity"] > 0]),
+        "final_pred_zero": len(df_predictions[df_predictions["quantity"] == 0]),
+        "monthly_totals": monthly_totals,
         "baseline_totals": baseline_totals,
-        "predict_year": max_year,
-        "predict_months": list(range(pred_start, pred_end + 1)),
+        "predict_year": pred_year,
+        "predict_months": predict_months_list,
         "baseline_weight": baseline_weight,
         "method_stats": method_stats,
         "diff_stats": diff_stats,

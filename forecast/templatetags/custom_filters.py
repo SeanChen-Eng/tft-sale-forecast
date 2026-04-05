@@ -77,3 +77,14 @@ def div(value, arg):
         return float(value) / float(arg) if float(arg) != 0 else 0
     except (TypeError, ValueError, ZeroDivisionError):
         return 0
+
+
+@register.filter
+def sort(value):
+    """对字典或列表进行排序，返回排序后的items"""
+    if hasattr(value, "items"):
+        return sorted(value.items(), key=lambda x: x[0])
+    try:
+        return sorted(value)
+    except (TypeError, ValueError):
+        return value
