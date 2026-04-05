@@ -19,7 +19,7 @@ from django.core.cache import cache
 # ==================== Model Config ====================
 MIN_TRAINING_MONTHS = 6
 SEQ_LEN = 6
-NUM_EPOCHS = 10
+NUM_EPOCHS = 50
 BATCH_SIZE = 32
 LEARNING_RATE = 1e-3
 HIDDEN_SIZE = 64
@@ -167,6 +167,19 @@ def calculate_trend_factor(df_monthly, df_2026_q1_monthly):
     return trend_factors
 
 
+# Feature columns for training (without baseline - TFT learns real patterns)
+TRAIN_FEATURE_COLS = [
+    "month",
+    "quarter",
+    "is_peak_season",
+    "is_low_season",
+    "is_year_end",
+    "is_spring_festival",
+    "sparse_item",
+    "yoy_growth_rate",
+]
+
+# Feature columns for baseline-aware prediction (includes baseline for reference)
 BASELINE_FEATURE_COLS = [
     "month",
     "quarter",

@@ -25,7 +25,7 @@ from forecast.services.predictor import (
     add_time_features,
     prepare_sequences,
     update_progress,
-    BASELINE_FEATURE_COLS,
+    TRAIN_FEATURE_COLS,
     MIN_TRAINING_MONTHS,
     SEQ_LEN,
     NUM_EPOCHS,
@@ -34,9 +34,58 @@ from forecast.services.predictor import (
     HIDDEN_SIZE,
     NUM_HEADS,
     DROPOUT,
-    BASELINE_WEIGHT,
     SPARSE_WEIGHT_MULTIPLIER,
 )
+
+
+def _calculate_smart_blend_weight(
+    hist_mean: float,
+    hist_std: float,
+    nonzero_ratio: float,
+    base_baseline_weight: float,
+) -> float:
+    """
+    Calculate smart blend weight based on data quality.
+    
+    Strategy:
+    - Stable sequences (low volatility, high density): TFT weight higher
+    - Sparse sequences (many zeros): baseline weight higher
+    - High volatility sequences: moderate blend
+    
+    Args:
+        hist_mean: Historical mean quantity
+        hist_std: Historical standard deviation
+        nonzero_ratio: Ratio of non-zero months
+        base_baseline_weight: User-specified base baseline weight
+        
+    Returns:
+        Adjusted baseline weight for blending
+    """
+    # Coefficient of variation (volatility measure)
+    cv = hist_std / max(hist_mean, 1) if hist_mean > 0 else 0
+    
+    # Stability score: lower CV and higher density = more stable
+    stability_score = (1 - min(cv, 2) / 2) * nonzero_ratio
+    
+    # Adjust baseline weight based on stability
+    # - High stability (score > 0.7): reduce baseline weight (TFT learned well)
+    # - Low stability (score < 0.3): increase baseline weight (trust human more)
+    # - Moderate: use base weight
+    
+    if stability_score > 0.7:
+        # Stable sequence: TFT learned patterns well, reduce baseline reliance
+        adjustment = -0.15
+    elif stability_score < 0.3:
+        # Unstable/sparse sequence: TFT struggles, trust baseline more
+        adjustment = +0.15
+    else:
+        # Moderate: slight adjustment
+        adjustment = (0.5 - stability_score) * 0.2
+    
+    # Apply adjustment, clamped to [0.2, 0.8]
+    adjusted_weight = max(0.2, min(0.8, base_baseline_weight + adjustment))
+    
+    return adjusted_weight
 
 
 def run_baseline_prediction(
@@ -56,13 +105,16 @@ def run_baseline_prediction(
         baseline_file_path: Path to baseline forecast Excel file
         predict_months: Number of months to predict (4-12, max 9)
         output_dir: Directory to save results
-        baseline_weight: Weight for baseline in blend (0-1), default 0.7
+        baseline_weight: Base weight for baseline in blend (0-1), default 0.7
+                        Actual weight is adjusted dynamically based on data quality.
 
     Returns:
         tuple: (csv_path, wide_csv_path, summary_dict)
     """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    feature_cols = BASELINE_FEATURE_COLS
+    # Use TRAIN_FEATURE_COLS (without baseline) for training
+    # This ensures TFT learns real sales patterns, not artificial baseline patterns
+    feature_cols = TRAIN_FEATURE_COLS
 
     # --- Step 1: Load and prepare data ---
     update_progress(job_id, 5, "Loading actual sales data...")
@@ -251,7 +303,7 @@ def run_baseline_prediction(
         key = (row["item"], row["customer"], row["month"])
         baseline_lookup[key] = row["baseline_qty"]
 
-    # Pre-compute historical mean and sparse flag for each combo
+    # Pre-compute historical statistics for each combo (for smart blending)
     combo_history_stats = {}
     for _, row in sufficient_combos.iterrows():
         item, customer = row["item"], row["customer"]
@@ -260,9 +312,12 @@ def run_baseline_prediction(
         ]
         qty_vals = combo_data["quantity"].values
         hist_mean = np.mean(qty_vals)
+        hist_std = np.std(qty_vals)
         nonzero_ratio = np.sum(qty_vals > 0) / len(qty_vals)
         combo_history_stats[(item, customer)] = {
             "mean": hist_mean,
+            "std": hist_std,
+            "nonzero_ratio": nonzero_ratio,
             "sparse_item": 1 if nonzero_ratio < 0.5 else 0,
         }
 
@@ -290,8 +345,13 @@ def run_baseline_prediction(
             current_baseline = baseline_vals[-SEQ_LEN:].copy()
 
             # Get pre-computed stats for this combo
-            stats = combo_history_stats.get((item, customer), {"mean": 0, "sparse_item": 0})
+            stats = combo_history_stats.get(
+                (item, customer), 
+                {"mean": 0, "std": 0, "nonzero_ratio": 0, "sparse_item": 0}
+            )
             hist_mean = stats["mean"]
+            hist_std = stats["std"]
+            nonzero_ratio = stats["nonzero_ratio"]
             sparse_item = stats["sparse_item"]
 
             for pred_idx in range(predict_months):
@@ -303,6 +363,7 @@ def run_baseline_prediction(
 
                 baseline = baseline_lookup.get((item, customer, month), 0)
 
+                # Prediction features use TRAIN_FEATURE_COLS (no baseline dependency)
                 month_features = {
                     "month": month,
                     "quarter": (month - 1) // 3 + 1,
@@ -310,7 +371,6 @@ def run_baseline_prediction(
                     "is_low_season": 1 if month in [1, 2, 3] else 0,
                     "is_year_end": 1 if month in [11, 12] else 0,
                     "is_spring_festival": 1 if month in [2, 3] else 0,
-                    "baseline_qty": baseline,
                     "sparse_item": sparse_item,
                     "yoy_growth_rate": 0.0,  # Default for prediction months
                 }
@@ -345,9 +405,15 @@ def run_baseline_prediction(
                 else:
                     tft_pred = max(0, tft_pred)
 
-                # Blend with baseline
+                # Smart blending: adjust weight based on data quality
+                smart_baseline_weight = _calculate_smart_blend_weight(
+                    hist_mean=hist_mean,
+                    hist_std=hist_std,
+                    nonzero_ratio=nonzero_ratio,
+                    base_baseline_weight=baseline_weight,
+                )
                 final_pred = (
-                    baseline_weight * tft_pred + (1 - baseline_weight) * baseline
+                    smart_baseline_weight * tft_pred + (1 - smart_baseline_weight) * baseline
                 )
 
                 predictions.append(
@@ -360,6 +426,8 @@ def run_baseline_prediction(
                         "method": "TFT_with_baseline",
                         "baseline_qty": baseline,
                         "tft_pred": round(tft_pred, 2),
+                        "blend_weight": round(smart_baseline_weight, 2),
+                        "nonzero_ratio": round(nonzero_ratio, 2),
                     }
                 )
 
@@ -397,6 +465,8 @@ def run_baseline_prediction(
                 "method": "baseline_only",
                 "baseline_qty": baseline,
                 "tft_pred": None,
+                "blend_weight": 0.0,  # 100% baseline
+                "nonzero_ratio": None,
             }
         )
 
@@ -444,6 +514,8 @@ def run_baseline_prediction(
                 "method",
                 "baseline_qty",
                 "tft_pred",
+                "blend_weight",
+                "nonzero_ratio",
             ]
         ],
         on=["item", "customer", "month"],
