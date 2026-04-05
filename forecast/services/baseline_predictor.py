@@ -35,6 +35,7 @@ from forecast.services.predictor import (
     NUM_HEADS,
     DROPOUT,
     BASELINE_WEIGHT,
+    SPARSE_WEIGHT_MULTIPLIER,
 )
 
 
@@ -159,7 +160,7 @@ def run_baseline_prediction(
         f"Quantity stats: min={train_qty.min():.1f}, max={train_qty.max():.1f}, mean={train_qty.mean():.1f}"
     )
 
-    X_qty, X_feat, y, _ = prepare_sequences(
+    X_qty, X_feat, y, _, weights = prepare_sequences(
         train_df, sufficient_combos, SEQ_LEN, feature_cols
     )
 
@@ -181,6 +182,7 @@ def run_baseline_prediction(
         torch.FloatTensor(X_qty_scaled).unsqueeze(-1),
         torch.FloatTensor(X_feat_scaled),
         torch.FloatTensor(y_scaled),
+        torch.FloatTensor(weights),
     )
     train_loader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True)
     update_progress(job_id, 30, f"Training sequences: {len(X_qty)}")
@@ -204,13 +206,15 @@ def run_baseline_prediction(
 
     for epoch in range(total_epochs):
         total_loss = 0
-        for batch_qty, batch_feat, batch_y in train_loader:
+        for batch_qty, batch_feat, batch_y, batch_weight in train_loader:
             batch_qty = batch_qty.to(device)
             batch_feat = batch_feat.to(device)
             batch_y = batch_y.to(device)
+            batch_weight = batch_weight.to(device)
             optimizer.zero_grad()
             outputs = model(batch_qty, batch_feat)
-            loss = criterion(outputs, batch_y)
+            # Weighted MSE loss for sparse sequence emphasis
+            loss = (batch_weight * (outputs - batch_y) ** 2).mean()
             loss.backward()
             optimizer.step()
             total_loss += loss.item()
@@ -247,6 +251,21 @@ def run_baseline_prediction(
         key = (row["item"], row["customer"], row["month"])
         baseline_lookup[key] = row["baseline_qty"]
 
+    # Pre-compute historical mean and sparse flag for each combo
+    combo_history_stats = {}
+    for _, row in sufficient_combos.iterrows():
+        item, customer = row["item"], row["customer"]
+        combo_data = train_df[
+            (train_df["item"] == item) & (train_df["customer"] == customer)
+        ]
+        qty_vals = combo_data["quantity"].values
+        hist_mean = np.mean(qty_vals)
+        nonzero_ratio = np.sum(qty_vals > 0) / len(qty_vals)
+        combo_history_stats[(item, customer)] = {
+            "mean": hist_mean,
+            "sparse_item": 1 if nonzero_ratio < 0.5 else 0,
+        }
+
     total_combos = len(combos_with_history) + len(combos_baseline_only)
     combo_idx = 0
 
@@ -270,6 +289,11 @@ def run_baseline_prediction(
             current_feat = feat_matrix[-SEQ_LEN:].copy()
             current_baseline = baseline_vals[-SEQ_LEN:].copy()
 
+            # Get pre-computed stats for this combo
+            stats = combo_history_stats.get((item, customer), {"mean": 0, "sparse_item": 0})
+            hist_mean = stats["mean"]
+            sparse_item = stats["sparse_item"]
+
             for pred_idx in range(predict_months):
                 month = pred_start + pred_idx
                 year = pred_year
@@ -287,6 +311,8 @@ def run_baseline_prediction(
                     "is_year_end": 1 if month in [11, 12] else 0,
                     "is_spring_festival": 1 if month in [2, 3] else 0,
                     "baseline_qty": baseline,
+                    "sparse_item": sparse_item,
+                    "yoy_growth_rate": 0.0,  # Default for prediction months
                 }
                 next_feat = np.array([[month_features[col] for col in feature_cols]])
 
@@ -305,21 +331,19 @@ def run_baseline_prediction(
                 tft_pred_raw = model(qty_tensor, feat_tensor).cpu().numpy()
                 tft_pred = qty_scaler.inverse_transform(tft_pred_raw.reshape(-1, 1))[0, 0]
                 tft_pred_original = tft_pred
-                tft_pred = max(0, tft_pred)
 
-                # Log when tft_pred is clipped to 0
+                # Post-processing: use historical mean when tft_pred < 0
                 if tft_pred_original < 0:
+                    # Use historical mean as fallback (capped at reasonable range)
+                    fallback_value = max(0, hist_mean) if hist_mean > 0 else baseline
                     logger.warning(
-                        f"tft_pred clipped: {item}+{customer} month={month} "
-                        f"raw={tft_pred_raw[0]:.4f} original={tft_pred_original:.2f} -> 0"
+                        f"tft_pred negative: {item}+{customer} month={month} "
+                        f"raw={tft_pred_raw[0]:.4f} original={tft_pred_original:.2f} "
+                        f"-> fallback={fallback_value:.2f} (hist_mean={hist_mean:.1f})"
                     )
-                    # Log history stats for this combo
-                    hist_stats = combo_data["quantity"].describe()
-                    logger.warning(
-                        f"  History: mean={hist_stats['mean']:.1f}, "
-                        f"min={hist_stats['min']:.1f}, max={hist_stats['max']:.1f}, "
-                        f"count={hist_stats['count']:.0f}"
-                    )
+                    tft_pred = fallback_value
+                else:
+                    tft_pred = max(0, tft_pred)
 
                 # Blend with baseline
                 final_pred = (

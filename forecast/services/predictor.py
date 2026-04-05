@@ -34,16 +34,19 @@ BASELINE_WEIGHT = 0.7
 
 
 class TimeSeriesDataset(Dataset):
-    def __init__(self, sequences, features, targets):
+    def __init__(self, sequences, features, targets, weights=None):
         self.sequences = sequences
         self.features = features
         self.targets = targets
+        self.weights = weights if weights is not None else torch.ones(len(targets))
 
     def __len__(self):
         return len(self.sequences)
 
     def __getitem__(self, idx):
-        return self.sequences[idx], self.features[idx], self.targets[idx]
+        if self.weights is not None:
+            return self.sequences[idx], self.features[idx], self.targets[idx], self.weights[idx]
+        return self.sequences[idx], self.features[idx], self.targets[idx], 1.0
 
 
 class EnhancedTFT(nn.Module):
@@ -86,6 +89,59 @@ def add_time_features(df):
     df["month_period"] = 1
     if "baseline_qty" not in df.columns:
         df["baseline_qty"] = 0.0
+
+    # Add sparse_item feature: 1 if combo has many zero-sales months
+    if "item" in df.columns and "customer" in df.columns:
+        # Calculate non-zero ratio for each combo
+        combo_stats = df.groupby(["item", "customer"]).agg(
+            nonzero_ratio=("quantity", lambda x: (x > 0).sum() / len(x))
+        ).reset_index()
+        # Mark as sparse if less than 50% months have sales > 0
+        combo_stats["sparse_item"] = (combo_stats["nonzero_ratio"] < 0.5).astype(int)
+        # Merge back to main df
+        df = df.merge(
+            combo_stats[["item", "customer", "sparse_item"]],
+            on=["item", "customer"],
+            how="left"
+        )
+        df["sparse_item"] = df["sparse_item"].fillna(0).astype(int)
+    else:
+        df["sparse_item"] = 0
+
+    # Add YoY (Year-over-Year) growth rate feature
+    # yoy_growth_rate = (current_month - same_month_last_year) / max(same_month_last_year, 1)
+    if "item" in df.columns and "customer" in df.columns and "year" in df.columns:
+        df = df.sort_values(["item", "customer", "year", "month"])
+        
+        # Create lookup for last year's same month quantity
+        yoy_values = []
+        for _, row in df.iterrows():
+            item, customer, year, month = row["item"], row["customer"], row["year"], row["month"]
+            last_year_data = df[
+                (df["item"] == item) & 
+                (df["customer"] == customer) & 
+                (df["year"] == year - 1) & 
+                (df["month"] == month)
+            ]
+            if len(last_year_data) > 0:
+                last_year_qty = last_year_data["quantity"].values[0]
+                current_qty = row["quantity"]
+                if last_year_qty > 0:
+                    yoy_rate = (current_qty - last_year_qty) / last_year_qty
+                else:
+                    # No sales last year, but has sales this year -> growth indicator
+                    yoy_rate = 1.0 if current_qty > 0 else 0.0
+            else:
+                # No data from last year
+                yoy_rate = 0.0
+            yoy_values.append(yoy_rate)
+        
+        df["yoy_growth_rate"] = yoy_values
+        # Clip extreme values to [-2, 2] for stability
+        df["yoy_growth_rate"] = df["yoy_growth_rate"].clip(-2, 2)
+    else:
+        df["yoy_growth_rate"] = 0.0
+
     return df
 
 
@@ -119,13 +175,18 @@ BASELINE_FEATURE_COLS = [
     "is_year_end",
     "is_spring_festival",
     "baseline_qty",
+    "sparse_item",
+    "yoy_growth_rate",
 ]
+
+# Sparse sequence weight multiplier in loss function
+SPARSE_WEIGHT_MULTIPLIER = 2.0
 
 
 def prepare_sequences(df_monthly, sufficient_combos, seq_len=6, feature_cols=None):
     if feature_cols is None:
         feature_cols = BASELINE_FEATURE_COLS
-    sequences, features, targets, combo_info = [], [], [], []
+    sequences, features, targets, combo_info, weights = [], [], [], [], []
     for _, row in sufficient_combos.iterrows():
         item, customer = row["item"], row["customer"]
         combo_data = df_monthly[
@@ -133,12 +194,27 @@ def prepare_sequences(df_monthly, sufficient_combos, seq_len=6, feature_cols=Non
         ].sort_values(["year", "month"])
         quantities = combo_data["quantity"].values
         feat_matrix = combo_data[feature_cols].values
+        
+        # Get sparse_item flag for this combo (use last value as it's constant per combo)
+        sparse_item = combo_data["sparse_item"].iloc[-1] if "sparse_item" in combo_data.columns else 0
+        
         for i in range(len(quantities) - seq_len):
             sequences.append(quantities[i : i + seq_len])
             features.append(feat_matrix[i : i + seq_len])
             targets.append(quantities[i + seq_len])
             combo_info.append((item, customer))
-    return np.array(sequences), np.array(features), np.array(targets), combo_info
+            
+            # Weight: higher for sparse sequences to help model learn them better
+            weight = 1.0 + SPARSE_WEIGHT_MULTIPLIER * sparse_item
+            weights.append(weight)
+            
+    return (
+        np.array(sequences),
+        np.array(features),
+        np.array(targets),
+        combo_info,
+        np.array(weights),
+    )
 
 
 def update_progress(job_id, progress, message=""):
@@ -237,7 +313,7 @@ def run_prediction(
 
     # --- Step 4: Prepare training data ---
     update_progress(job_id, 35, "Preparing training sequences...")
-    X_qty, X_feat, y, _ = prepare_sequences(
+    X_qty, X_feat, y, _, weights = prepare_sequences(
         df_monthly, sufficient_combos, SEQ_LEN, feature_cols
     )
 
@@ -260,6 +336,7 @@ def run_prediction(
         torch.FloatTensor(X_qty_scaled).unsqueeze(-1),
         torch.FloatTensor(X_feat_scaled),
         torch.FloatTensor(y_scaled),
+        torch.FloatTensor(weights),
     )
     train_loader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True)
     update_progress(job_id, 40, f"Training sequences: {len(X_qty)}")
@@ -280,13 +357,15 @@ def run_prediction(
     total_epochs = NUM_EPOCHS
     for epoch in range(total_epochs):
         total_loss = 0
-        for batch_qty, batch_feat, batch_y in train_loader:
+        for batch_qty, batch_feat, batch_y, batch_weight in train_loader:
             batch_qty = batch_qty.to(device)
             batch_feat = batch_feat.to(device)
             batch_y = batch_y.to(device)
+            batch_weight = batch_weight.to(device)
             optimizer.zero_grad()
             outputs = model(batch_qty, batch_feat)
-            loss = criterion(outputs, batch_y)
+            # Weighted MSE loss
+            loss = (batch_weight * (outputs - batch_y) ** 2).mean()
             loss.backward()
             optimizer.step()
             total_loss += loss.item()
@@ -351,6 +430,7 @@ def run_prediction(
                     "is_low_season": 1 if month in [1, 2, 3] else 0,
                     "is_year_end": 1 if month in [11, 12] else 0,
                     "is_spring_festival": 1 if month in [2, 3] else 0,
+                    "yoy_growth_rate": 0.0,  # Default for prediction months
                 }
                 next_feat = np.array([[month_features[col] for col in feature_cols]])
 
